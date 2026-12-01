@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+# The reference rig and the fuzz targets have their own lock files.
+exclude = ["opus-ref", "fuzz"]
+members = ["crates/aoede", "crates/aoede-audio"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/emblaze182/aoede"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

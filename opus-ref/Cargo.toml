@@ -1,0 +1,31 @@
+# The Opus reference rig: measures decoders and encoders against libopus
+# and the conformance vectors, in its own image (`./run rig`). Not part of
+# the workspace, with its own lock file, so the codecs measured here never
+# reach the codec's own dependencies or its cargo-deny check. libopus
+# itself is no dependency: the rig runs its programs.
+[package]
+name = "opus-ref"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Other Opus codecs in Rust, each pinned to the version measured.
+opus1 = "=0.3.0"
+opus-decoder = "=0.1.1"
+opus-pure = "=0.2.5"
+rusty-opus = "=1.2.1"
+ruopus = "=0.1.2"
+opus-rs = "=0.1.42"
+opuscule = "=0.2.2"
+# Our own codec, measured beside them.
+ours = { package = "aoede", path = "../crates/aoede" }
+audio = { package = "aoede-audio", path = "../crates/aoede-audio" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Function names for the profiler; no cost at run time.
+debug = "line-tables-only"

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# One command for everything. It all runs inside Docker, so Rust need not be
+# installed on this machine.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Builds and tests run with no network and a read-only project folder.
+# Crates and the advisory database are downloaded first, by `fetch`,
+# whenever Cargo.lock has changed; downloading runs no crate code.
+in_net() { docker compose run --rm net "$@"; }
+fetch() {
+  in_net sh -c 'cargo fetch --locked && cargo deny fetch'
+  shasum Cargo.lock > .fetched-lock
+}
+in_docker() {
+  shasum -s -c .fetched-lock 2>/dev/null || fetch
+  docker compose run --rm dev "$@"
+}
+
+case "${1:-help}" in
+  test)    in_docker cargo test --workspace --all-features ;;
+  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
+  fmt)     docker compose run --rm edit cargo fmt --all ;;
+  fetch)   fetch ;;
+  bench)   in_docker cargo bench --workspace --all-features ;;
+  fuzz)
+    # Coverage-guided: ./run fuzz [seconds]. The decoder starts from packets
+    # libopus made. The corpus and findings stay in the fuzz-out volume, at
+    # fuzz/artifacts/ in the container.
+    seconds="${2:-60}"
+    docker compose build -q fuzz
+    docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
+    docker compose run --rm fuzz sh -c "mkdir -p fuzz/artifacts/corpus/opus fuzz/artifacts/opus && \
+      cargo fuzz run --fuzz-dir fuzz --target-dir /target/fuzz opus \
+        fuzz/artifacts/corpus/opus fuzz/seeds/opus -- \
+        -max_total_time=$seconds -artifact_prefix=fuzz/artifacts/opus/" ;;
+  opus-ref)
+    # The Opus reference rig: ./run opus-ref
+    # [conformance|speed|speed-by-vector|speech-decode|encode|mutate [N]|all [N]].
+    # Its own image, with libopus and the conformance vectors; its own
+    # crates and lock file. The image is built on first use, which
+    # downloads libopus and the vectors.
+    shift
+    docker compose build -q opus-ref
+    docker compose run --rm opus-ref-net cargo fetch --locked --manifest-path opus-ref/Cargo.toml
+    docker compose run --rm -e CARGO_TARGET_DIR=/target -e ONLY -e OURS_ASK -e OURS_PAUSES_UNSENT -e OURS_COPIES -e PACKET_MS opus-ref sh -c \
+      'cargo build --release --locked -q --manifest-path opus-ref/Cargo.toml && /target/release/opus-ref "$@"' opus-ref "$@" ;;
+  opus-profile)
+    # Where a codec's time goes: ./run opus-profile
+    # decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC]
+    # [SECONDS], CODEC the start of a name in the rig's tables (opus1 by
+    # default). perf needs the PERFMON capability, granted to this command
+    # only.
+    what="${2:?decode, decode-wide, decode-speech, decode-speech-wide or encode}"; codec="${3:-opus1}"; seconds="${4:-6}"
+    docker compose build -q opus-ref
+    docker compose run --rm --cap-add PERFMON -e CARGO_TARGET_DIR=/target -e SPIN_RATE opus-ref sh -c \
+      'cargo build --release --locked -q --manifest-path opus-ref/Cargo.toml && cd /tmp && \
+       perf record -q -F 2000 -o p.data /target/release/opus-ref "spin-$1" "$2" "$3" 2>/dev/null && \
+       perf report -i p.data --no-children --percent-limit 1.5 --stdio 2>/dev/null | grep -v "^#" | grep -v "^$" | head -40' \
+      opus-profile "$what" "$codec" "$seconds" ;;
+  check)   "$0" lint && "$0" test ;;
+  shell)   in_docker bash ;;
+  *)
+    cat <<'HELP'
+Usage: ./run <command>
+
+  test     Run all saved tests
+  lint     Check formatting, common mistakes, and dependencies against the
+           RustSec advisories, allowed sources and licences (cargo-deny)
+  fmt      Format the code (the only command that may change the project)
+  fetch    Download crates and the advisory database. Runs by itself when
+           Cargo.lock has changed; run it by hand for fresh advisories
+  bench    Run all benchmarks
+  fuzz [SECONDS]
+           Fuzz the decoder, starting from packets libopus made
+  opus-ref [conformance|speed|speed-by-vector|speech-decode|encode|mutate [N]|all [N]]
+           Measure this codec and other Rust Opus codecs against libopus
+           and the conformance vectors
+  opus-profile decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC] [SECONDS]
+           Where a codec's time goes (perf)
+  check    Run lint and test
+  shell    Open a shell inside the build container
+HELP
+    ;;
+esac

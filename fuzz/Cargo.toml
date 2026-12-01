@@ -1,0 +1,29 @@
+# Coverage-guided fuzz targets, built only in the fuzzing image with
+# a nightly compiler: `./run fuzz <target> [seconds]`. Not part of the
+# workspace, with its own lock file, so libfuzzer-sys never reaches the
+# codec's dependencies or its cargo-deny check.
+[package]
+name = "aoede-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aoede = { path = "../crates/aoede" }
+aoede-audio = { path = "../crates/aoede-audio" }
+
+[[bin]]
+name = "opus"
+path = "fuzz_targets/opus.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

@@ -4,6 +4,8 @@ An Opus codec written from scratch in Rust (RFC 6716, updated by RFC 8251), opti
 
 The name is that of the muse of voice and song.
 
+> **Status: work in progress, nowhere near a release.** The encoder covers speech only, interfaces change without notice, and nothing here has run in production. It is published to be read, tried and measured.
+
 ## Results
 
 Measured with `./run opus-ref` on one core of an Apple M4 Max (arm64, Linux in Docker), against libopus 1.5.2 built with its defaults. Times are nanoseconds per packet; the figure in brackets is the time relative to libopus, so lower is better. `opus1` 0.3.0 was the fastest of the other Rust Opus codecs measured.
@@ -49,7 +51,7 @@ Read the last column with care. It measures how close the decoded waveform is to
 - **Encoder:** speech in SILK from 8 and 16 kHz, in packets of 10, 20, 40 and 60 ms. On request it leaves pauses unsent and adds low-rate copies against packet loss.
 - **Not built yet:** encoding in CELT and in hybrid frames.
 
-This is early work. The interfaces will change and nothing is published on crates.io yet.
+Nothing is published on crates.io yet.
 
 ## The crates
 

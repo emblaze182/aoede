@@ -2,7 +2,15 @@
 //! 10, 20, 40 or 60 ms, each one SILK frame of the packet's length.
 
 use crate::silk::{self, Rate};
-use aoede_audio::{Encode, EncodeError};
+
+/// Why audio could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// Not 1 to 6 whole frames of 20 ms.
+    BadFrame,
+    /// `out` cannot hold the packet.
+    OutputTooSmall,
+}
 
 /// An Opus encoder for one channel of speech.
 pub struct Encoder {
@@ -37,18 +45,6 @@ impl Encoder {
             samples: rate.hertz() / 50,
             copies_on_loss: false,
         }
-    }
-
-    /// An encoder from the linear audio at `rate`, behind its
-    /// `Encode`: narrowband SILK from 8 kHz, wideband from 16 kHz.
-    pub fn for_linear(rate: aoede_audio::Rate, bitrate: u32) -> Self {
-        Self::new(
-            match rate {
-                aoede_audio::Rate::Hz8000 => Rate::Hz8000,
-                aoede_audio::Rate::Hz16000 => Rate::Hz16000,
-            },
-            bitrate,
-        )
     }
 
     /// Has silence sent as nothing, or not: after 200 ms without speech
@@ -107,26 +103,11 @@ impl Encoder {
     pub fn final_range(&self) -> u32 {
         self.silk.final_range()
     }
-}
 
-/// The frames of 20 ms that one packet may hold, and how they are split
-/// into Opus frames of one length: so many frames of so many 20 ms each.
-const SPLIT: [(usize, usize); 6] = [(1, 1), (1, 2), (1, 3), (2, 2), (5, 1), (2, 3)];
-
-impl Encode for Encoder {
-    fn rate(&self) -> aoede_audio::Rate {
-        if self.samples == 160 {
-            aoede_audio::Rate::Hz8000
-        } else {
-            aoede_audio::Rate::Hz16000
-        }
-    }
-
-    fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, EncodeError> {
-        self.encode_frames(pcm, out)
-    }
-
-    fn expect_loss(&mut self, lost: u8) {
+    /// Tells the encoder what share of its packets the far side reports
+    /// lost, in 256ths. With `copies_on_loss` on, copies are sent from 3 %
+    /// and no more under 1 %; else nothing is done.
+    pub fn expect_loss(&mut self, lost: u8) {
         if !self.copies_on_loss {
             return;
         }
@@ -137,10 +118,12 @@ impl Encode for Encoder {
         }
     }
 
-    /// One Opus packet for 20 to 120 ms: one frame of 20, 40 or 60 ms
+    /// Encodes `pcm`, 1 to 6 whole frames of 20 ms, into `out` as one Opus
+    /// packet of 20 to 120 ms, and returns its length; 0 when nothing is to
+    /// be sent, as for a pause left unsent. One frame of 20, 40 or 60 ms
     /// where that is the time, else frames of one length packed together
-    /// (RFC 6716, 3.2.5). A packet in which nothing is sent is no packet.
-    fn encode_frames(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, EncodeError> {
+    /// (RFC 6716, 3.2.5).
+    pub fn encode_packet(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, EncodeError> {
         let whole = pcm.len() / self.samples;
         if pcm.is_empty() || !pcm.len().is_multiple_of(self.samples) || whole > SPLIT.len() {
             return Err(EncodeError::BadFrame);
@@ -150,7 +133,7 @@ impl Encode for Encoder {
             if out.len() < 2 {
                 return Err(EncodeError::OutputTooSmall);
             }
-            let length = Encoder::encode(self, pcm, out);
+            let length = self.encode(pcm, out);
             return Ok(if length <= 1 { 0 } else { length });
         }
         // The frames first, behind room for the longest head: the first
@@ -169,7 +152,7 @@ impl Encode for Encoder {
             if end < at + 1 {
                 return Err(EncodeError::OutputTooSmall);
             }
-            let made = Encoder::encode(self, pcm, &mut out[at - 1..end]);
+            let made = self.encode(pcm, &mut out[at - 1..end]);
             toc = out[at - 1];
             *length = made.saturating_sub(1);
             at += *length;
@@ -197,3 +180,7 @@ impl Encode for Encoder {
         Ok(size + at - head)
     }
 }
+
+/// The frames of 20 ms that one packet may hold, and how they are split
+/// into Opus frames of one length: so many frames of so many 20 ms each.
+const SPLIT: [(usize, usize); 6] = [(1, 1), (1, 2), (1, 3), (2, 2), (5, 1), (2, 3)];

@@ -2,7 +2,7 @@
 //! by RFC 8251).
 //!
 //! It supports the whole of Opus and is optimised for speech at 8 and
-//! 16 kHz, the rates of the linear audio between codecs. It is
+//! 16 kHz. It is
 //! measured against libopus and the fastest Rust codec that exists on the
 //! reference rig (`./run opus-ref`); the aim is the same or better result
 //! at less CPU.
@@ -20,12 +20,12 @@
 //! - `celt`: the CELT decoder (4.3), whose bits are read exactly as the
 //!   reference reads them and whose sound is the reference's to within
 //!   rounding.
-//! - `decoder`: the decoder behind the linear audio's `Decode`: SILK, CELT
-//!   and hybrid frames, and the changes between them.
+//! - `decoder`: the whole decoder: SILK, CELT and hybrid frames, and the
+//!   changes between them.
 //!
-//! - `encoder`: the encoder behind the linear audio's `Encode`: speech in
-//!   SILK from 8 and 16 kHz, in packets of 10 to 60 ms, with pauses left
-//!   unsent and low-rate copies against loss on request.
+//! - `encoder`: speech in SILK from 8 and 16 kHz, in frames of 10 to
+//!   60 ms and packets of up to 120 ms, with pauses left unsent and
+//!   low-rate copies against loss on request.
 //!
 //! Not built yet: encoding in CELT and in hybrid frames.
 //!
@@ -41,8 +41,8 @@ pub mod range;
 pub mod range_encoder;
 pub mod silk;
 
-pub use decoder::Decoder;
-pub use encoder::Encoder;
+pub use decoder::{DecodeError, Decoder};
+pub use encoder::{EncodeError, Encoder};
 pub use packet::{Bandwidth, Frames, Mode, PacketError, Toc};
 pub use range::RangeDecoder;
 pub use range_encoder::RangeEncoder;

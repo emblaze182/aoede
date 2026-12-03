@@ -149,11 +149,16 @@ impl OursDecoder {
     /// `whole`, reading every frame to its end.
     fn new(rate: u32, channels: usize, whole: bool) -> Result<Self, String> {
         if !whole && channels == 1 {
-            if let Some(rate) = audio::Rate::from_hertz(rate) {
+            let output = match rate {
+                8_000 => Some(ours::silk::Output::Hz8000),
+                16_000 => Some(ours::silk::Output::Hz16000),
+                _ => None,
+            };
+            if let Some(output) = output {
                 return Ok(Self {
-                    inner: ours::Decoder::new(rate),
-                    scratch: vec![0; max_frame(rate.hertz())],
-                    last: Last(rate.frame()),
+                    inner: ours::Decoder::new(output),
+                    scratch: vec![0; max_frame(rate)],
+                    last: Last(rate as usize / 50),
                     whole,
                 });
             }
@@ -183,7 +188,6 @@ impl OursDecoder {
 
 impl Decode for OursDecoder {
     fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> Result<(), String> {
-        use audio::Decode as _;
         let samples = if packet.is_empty() {
             self.inner.conceal(&mut self.scratch[..self.last.0])
         } else {

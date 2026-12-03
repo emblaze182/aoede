@@ -1,8 +1,7 @@
-//! The Opus decoder behind the linear audio's `Decode` (RFC 6716, section
-//! 4): SILK frames, CELT frames, and hybrid frames with SILK below 8 kHz
-//! and CELT above, of one or two coded channels, given out as one channel
-//! at 8 or 16 kHz; for checking against the reference also at its other
-//! rates, and as two channels.
+//! The Opus decoder (RFC 6716, section 4): SILK frames, CELT frames, and
+//! hybrid frames with SILK below 8 kHz and CELT above, of one or two coded
+//! channels, given out at any rate Opus has, 8 to 48 kHz, as one channel
+//! or as two.
 //!
 //! - **SILK** output is the reference decoder's, sample for sample.
 //! - **CELT** output equals the reference decoder's to within rounding.
@@ -23,7 +22,14 @@ use crate::celt;
 use crate::packet::{self, Bandwidth, Mode, Toc};
 use crate::range::RangeDecoder;
 use crate::silk;
-use aoede_audio::{Decode, DecodeError, Rate};
+/// Why a packet could not be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The bytes are not an Opus packet this decoder can read.
+    BadPacket,
+    /// `out` cannot hold the samples the packet gives.
+    OutputTooSmall,
+}
 
 /// The longest Opus packet: 120 ms.
 const MAX_PACKET_MS: usize = 120;
@@ -55,25 +61,22 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder for the linear audio, at one of its rates.
+    /// A decoder of one channel at `output`, any rate Opus gives out.
     ///
-    /// At these rates nothing above 8 kHz is given out, and CELT's part of
-    /// a hybrid frame lies above 8 kHz. This decoder reads past it and
-    /// decodes the frame's SILK part only; the samples are the same. It
-    /// does not read such a frame to its end, so `final_range` does not
+    /// At 8 to 16 kHz nothing above 8 kHz is given out, and CELT's part
+    /// of a hybrid frame lies above 8 kHz. This decoder then reads past it
+    /// and decodes the frame's SILK part only; the samples are the same.
+    /// It does not read such a frame to its end, so `final_range` does not
     /// hold the encoder's value after one.
-    pub fn new(rate: Rate) -> Self {
-        let mut decoder = Self::at(match rate {
-            Rate::Hz8000 => silk::Output::Hz8000,
-            Rate::Hz16000 => silk::Output::Hz16000,
-        });
+    pub fn new(output: silk::Output) -> Self {
+        let mut decoder = Self::at(output);
         decoder.skip_unheard = true;
         decoder
     }
 
-    /// A decoder at any rate Opus gives out, up to 48 kHz, that reads
-    /// every frame to its end. The linear audio has only two of these
-    /// rates; this is for checking the codec against its reference.
+    /// A decoder of one channel at `output` that reads every frame to its
+    /// end, so that `final_range` can always be checked against the
+    /// encoder's: for checking the codec against its reference.
     pub fn at(output: silk::Output) -> Self {
         Self::with(output, 1)
     }
@@ -153,6 +156,44 @@ impl Decoder {
         self.bend_back(pcm);
         give_out(pcm, out);
         Ok(())
+    }
+
+    /// The rate it gives out.
+    pub fn output(&self) -> silk::Output {
+        self.output
+    }
+
+    /// Decodes one Opus packet into `out` and returns the samples written,
+    /// of all channels given out: 2.5 to 120 ms of them.
+    pub fn decode(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, DecodeError> {
+        let frames = packet::parse(packet).map_err(|_| DecodeError::BadPacket)?;
+        let toc = frames.toc;
+        let each = self.outputs * toc.samples_at(self.output.hertz() as u32);
+        let total = frames.len() * each;
+        if frames.len() * usize::from(toc.frame_samples) > 48 * MAX_PACKET_MS
+            || each > self.outputs * MAX_FRAME
+        {
+            return Err(DecodeError::BadPacket);
+        }
+        let out = out.get_mut(..total).ok_or(DecodeError::OutputTooSmall)?;
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let result = self.packet(&frames, each, out, &mut scratch[..total]);
+        self.scratch = scratch;
+        result.map(|()| total)
+    }
+
+    /// Fills `out` for a packet that never came, as well as the codec can
+    /// conceal it, and returns the samples written: `out.len()`. After a
+    /// pause the sender left unsent this is comfort noise.
+    pub fn conceal(&mut self, out: &mut [i16]) -> usize {
+        let mut scratch = core::mem::take(&mut self.scratch);
+        for out in out.chunks_mut(scratch.len().max(1)) {
+            let pcm = &mut scratch[..out.len()];
+            self.lost(pcm);
+            give_out(pcm, out);
+        }
+        self.scratch = scratch;
+        out.len()
     }
 
     /// Stands in for a lost packet with the help of the packet after it,
@@ -370,7 +411,7 @@ impl Decoder {
             let milliseconds = (size / self.outputs * 1000 / hertz).max(10);
             self.silk
                 .decode(&mut range, rate, milliseconds, toc.stereo, out)
-                .map_err(|_| DecodeError::BadPayload)?;
+                .map_err(|_| DecodeError::BadPacket)?;
         }
 
         // A short CELT frame at the end of the bytes smooths a change of
@@ -462,7 +503,7 @@ impl Decoder {
                     toc.stereo,
                     pcm,
                 )
-                .map_err(|_| DecodeError::BadPayload)?;
+                .map_err(|_| DecodeError::BadPacket)?;
         } else if self.last_mode == Some(Mode::Hybrid)
             && !(redundancy && celt_to_silk && self.last_redundancy)
             && !self.celt_unheard()
@@ -642,47 +683,5 @@ fn soft_clip(pcm: &mut [f32], bend: &mut f32) {
 fn give_out(pcm: &[f32], out: &mut [i16]) {
     for (out, &value) in out.iter_mut().zip(pcm) {
         *out = value.clamp(-32_768.0, 32_767.0).round_ties_even() as i16;
-    }
-}
-
-impl Decode for Decoder {
-    /// The linear audio's rate; for a decoder made by `at` with a rate the
-    /// linear audio has not, this says 16 kHz and is not to be used.
-    fn rate(&self) -> Rate {
-        Rate::from_hertz(self.output.hertz() as u32).unwrap_or(Rate::Hz16000)
-    }
-
-    fn decode(&mut self, payload: &[u8], out: &mut [i16]) -> Result<usize, DecodeError> {
-        let frames = packet::parse(payload).map_err(|_| DecodeError::BadPayload)?;
-        let toc = frames.toc;
-        let each = self.outputs * toc.samples_at(self.output.hertz() as u32);
-        let total = frames.len() * each;
-        if frames.len() * usize::from(toc.frame_samples) > 48 * MAX_PACKET_MS
-            || each > self.outputs * MAX_FRAME
-        {
-            return Err(DecodeError::BadPayload);
-        }
-        let out = out.get_mut(..total).ok_or(DecodeError::OutputTooSmall)?;
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let result = self.packet(&frames, each, out, &mut scratch[..total]);
-        self.scratch = scratch;
-        result.map(|()| total)
-    }
-
-    /// The low-rate copy in `next` where it has one, concealment for the
-    /// rest.
-    fn recover(&mut self, next: &[u8], out: &mut [i16]) -> usize {
-        Decoder::recover(self, next, out)
-    }
-
-    fn conceal(&mut self, out: &mut [i16]) -> usize {
-        let mut scratch = core::mem::take(&mut self.scratch);
-        for out in out.chunks_mut(scratch.len().max(1)) {
-            let pcm = &mut scratch[..out.len()];
-            self.lost(pcm);
-            give_out(pcm, out);
-        }
-        self.scratch = scratch;
-        out.len()
     }
 }

@@ -337,8 +337,8 @@ fn time_decoder_over(
 }
 
 /// Time to decode one packet: the 12 vectors together at 48 kHz stereo,
-/// and the three SILK vectors (02 to 04) at 8 kHz mono, as the bridge to
-/// G.711 decodes. Beside libopus on the same streams.
+/// and the three SILK vectors (02 to 04) at 8 kHz mono, as a speech call
+/// decodes them. Beside libopus on the same streams.
 fn speed() {
     println!("## Decoding speed: ns per packet, best of {ROUNDS} passes\n");
     let streams: Vec<Vec<u8>> = (1..=12)
@@ -620,7 +620,7 @@ fn reference_decode(bit: &Path, out: &Path, rate: u32, channels: usize) -> Optio
     Some(pcm_of(&std::fs::read(out).ok()?))
 }
 
-/// Speech from linear samples at 8 and at 16 kHz mono, 20 ms
+/// Speech from 16-bit samples at 8 and at 16 kHz mono, 20 ms
 /// frames, the VoIP application: each encoder at two bitrates per rate.
 fn encode() {
     encode_at(8_000, [12_000, 20_000]);

@@ -1,8 +1,8 @@
 //! The Opus encoder through the Opus decoder: packets of every length it
-//! makes, at both rates of the linear audio.
+//! makes, at 8 and 16 kHz.
 
-use aoede::silk;
-use aoede_audio::{Decode, Encode, EncodeError};
+use aoede::silk::{self, Output};
+use aoede::EncodeError;
 
 /// A tone that glides, with a little noise in it.
 fn signal(hertz: usize, samples: usize) -> Vec<i16> {
@@ -20,15 +20,15 @@ fn signal(hertz: usize, samples: usize) -> Vec<i16> {
 
 #[test]
 fn packets_of_every_length_are_decoded_whole() {
-    for (rate, linear) in [
-        (silk::Rate::Hz8000, aoede_audio::Rate::Hz8000),
-        (silk::Rate::Hz16000, aoede_audio::Rate::Hz16000),
+    for (rate, output) in [
+        (silk::Rate::Hz8000, Output::Hz8000),
+        (silk::Rate::Hz16000, Output::Hz16000),
     ] {
         let hertz = rate.hertz();
         let pcm = signal(hertz, 3 * hertz);
         for milliseconds in [10, 20, 40, 60] {
             let mut encoder = aoede::Encoder::new(rate, 20_000);
-            let mut decoder = aoede::Decoder::new(linear);
+            let mut decoder = aoede::Decoder::new(output);
             let samples = hertz / 1000 * milliseconds;
             let (mut power, mut noise) = (0f64, 0f64);
             let mut before = vec![0i16; samples];
@@ -71,22 +71,24 @@ fn audio_of_another_length_makes_no_packet() {
 }
 
 #[test]
-fn frames_of_one_packet_are_packed_as_the_linear_audio_asks() {
-    // 20 to 120 ms in one packet, behind the linear audio's `Encode`.
-    for (rate, linear) in [
-        (silk::Rate::Hz8000, aoede_audio::Rate::Hz8000),
-        (silk::Rate::Hz16000, aoede_audio::Rate::Hz16000),
+fn frames_of_20_ms_are_packed_into_one_packet() {
+    // 20 to 120 ms in one packet.
+    for (rate, output) in [
+        (silk::Rate::Hz8000, Output::Hz8000),
+        (silk::Rate::Hz16000, Output::Hz16000),
     ] {
         let hertz = rate.hertz();
+        let frame = hertz / 50;
         let pcm = signal(hertz, 3 * hertz);
         for frames in 1..=6 {
-            let mut encoder = aoede::Encoder::for_linear(linear, 20_000);
-            assert_eq!(Encode::rate(&encoder), linear);
-            let mut decoder = aoede::Decoder::new(linear);
-            let samples = frames * linear.frame();
+            let mut encoder = aoede::Encoder::new(rate, 20_000);
+            assert_eq!(encoder.frame_samples(), frame);
+            let mut decoder = aoede::Decoder::new(output);
+            assert_eq!(decoder.output(), output);
+            let samples = frames * frame;
             for pcm in pcm.chunks_exact(samples) {
                 let mut packet = [0u8; 1_500];
-                let length = encoder.encode_frames(pcm, &mut packet).unwrap();
+                let length = encoder.encode_packet(pcm, &mut packet).unwrap();
                 let mut out = [0i16; 1_920];
                 assert_eq!(decoder.decode(&packet[..length], &mut out), Ok(samples));
             }
@@ -94,16 +96,16 @@ fn frames_of_one_packet_are_packed_as_the_linear_audio_asks() {
             // frame is none.
             let mut packet = [0u8; 1_500];
             assert_eq!(
-                encoder.encode_frames(&pcm[..7 * linear.frame()], &mut packet),
+                encoder.encode_packet(&pcm[..7 * frame], &mut packet),
                 Err(EncodeError::BadFrame)
             );
             assert_eq!(
-                encoder.encode_frames(&pcm[..linear.frame() + 1], &mut packet),
+                encoder.encode_packet(&pcm[..frame + 1], &mut packet),
                 Err(EncodeError::BadFrame)
             );
             // Too little room is never overrun, and none at all is said.
             for room in 0..40 {
-                let made = encoder.encode_frames(&pcm[..samples], &mut packet[..room]);
+                let made = encoder.encode_packet(&pcm[..samples], &mut packet[..room]);
                 assert!(made.is_ok_and(|length| length <= room) || made.is_err());
                 assert!(room >= 2 || made.is_err());
             }
@@ -114,9 +116,9 @@ fn frames_of_one_packet_are_packed_as_the_linear_audio_asks() {
 #[test]
 fn a_pause_left_unsent_is_no_packet_whatever_its_length() {
     for frames in [1usize, 4, 5] {
-        let mut encoder = aoede::Encoder::for_linear(aoede_audio::Rate::Hz8000, 16_000);
+        let mut encoder = aoede::Encoder::new(silk::Rate::Hz8000, 16_000);
         encoder.leave_pauses_unsent(true);
-        let mut decoder = aoede::Decoder::new(aoede_audio::Rate::Hz8000);
+        let mut decoder = aoede::Decoder::new(Output::Hz8000);
         let samples = frames * 160;
         let speech = signal(8_000, 10 * samples);
         let mut unsent = 0;
@@ -128,7 +130,7 @@ fn a_pause_left_unsent_is_no_packet_whatever_its_length() {
             .chain(speech.chunks_exact(samples))
         {
             let mut packet = [0u8; 1_500];
-            let length = encoder.encode_frames(pcm, &mut packet).unwrap();
+            let length = encoder.encode_packet(pcm, &mut packet).unwrap();
             let mut out = [0i16; 1_920];
             if length == 0 {
                 unsent += 1;
@@ -158,7 +160,7 @@ fn carries_a_copy(packet: &[u8]) -> bool {
 fn copies_follow_the_loss_the_far_side_reports() {
     let pcm = signal(8_000, 8 * 8_000);
     let copies_in = |allowed: bool, reports: &[(usize, u8)]| -> Vec<bool> {
-        let mut encoder = aoede::Encoder::for_linear(aoede_audio::Rate::Hz8000, 16_000);
+        let mut encoder = aoede::Encoder::new(silk::Rate::Hz8000, 16_000);
         encoder.copies_on_loss(allowed);
         pcm.chunks_exact(160)
             .enumerate()
@@ -167,7 +169,7 @@ fn copies_follow_the_loss_the_far_side_reports() {
                     encoder.expect_loss(loss);
                 }
                 let mut packet = [0u8; 1_276];
-                let length = encoder.encode_frames(frame, &mut packet).unwrap();
+                let length = encoder.encode_packet(frame, &mut packet).unwrap();
                 carries_a_copy(&packet[..length])
             })
             .collect()

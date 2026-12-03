@@ -16,7 +16,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 aoede = { path = "../crates/aoede" }
-aoede-audio = { path = "../crates/aoede-audio" }
 
 [[bin]]
 name = "opus"

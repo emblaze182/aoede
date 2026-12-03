@@ -1,12 +1,11 @@
 //! The Opus decoder on any bytes: a run of packets, each behind its
 //! length in two bytes, a length of zero standing for a lost packet. A
 //! packet after a lost one is first asked for its low-rate copy, for
-//! 20 ms or 60. The decoder must take whatever comes, at both rates of
-//! the linear audio and, as two channels, at 16 and 48 kHz, and never
-//! write more than it says.
+//! 20 ms or 60. The decoder must take whatever comes, as one channel at
+//! 8 and 16 kHz and as two at 16 and 48 kHz, and never write more than
+//! it says.
 #![no_main]
 
-use aoede_audio::{Decode, Rate};
 use libfuzzer_sys::fuzz_target;
 use aoede::silk::Output;
 
@@ -43,8 +42,8 @@ fn run(decoder: &mut aoede::Decoder, frame: usize, data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    for rate in [Rate::Hz8000, Rate::Hz16000] {
-        run(&mut aoede::Decoder::new(rate), rate.frame(), data);
+    for (output, frame) in [(Output::Hz8000, 160), (Output::Hz16000, 320)] {
+        run(&mut aoede::Decoder::new(output), frame, data);
     }
     for (output, frame) in [(Output::Hz16000, 640), (Output::Hz48000, 1_920)] {
         run(&mut aoede::Decoder::two_channels(output), frame, data);

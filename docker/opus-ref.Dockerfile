@@ -75,12 +75,3 @@ RUN apt-get update \
 
 ENV OPUS_REF=/opt/opus-ref
 WORKDIR /work
-
-# Another implementation of G.722, to make fixtures for our own:
-# ffmpeg from the image's distribution, used as a program here only. No
-# crate of the codec depends on it and it never ships. Its version is
-# written beside the fixtures it made.
-RUN set -eu; \
-    apt-get update -qq; \
-    apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null; \
-    rm -rf /var/lib/apt/lists/*

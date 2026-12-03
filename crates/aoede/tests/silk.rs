@@ -5,7 +5,6 @@
 
 use aoede::range::RangeDecoder;
 use aoede::{packet, silk, Decoder};
-use aoede_audio::{Decode, Rate};
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len() / 2)
@@ -130,11 +129,14 @@ fn replay_silk(fixture: &str) -> (usize, Vec<silk::Rate>) {
     (packets.len(), rates)
 }
 
-/// Replays a fixture decoded at 8 or 16 kHz through the decoder behind
-/// `Decode` as well. Returns the packets checked.
+/// Replays a fixture decoded at 8 or 16 kHz through the whole Opus
+/// decoder as well. Returns the packets checked.
 fn replay(fixture: &str) -> usize {
     let (hertz, packets) = read(fixture);
-    let mut decoder = Decoder::new(Rate::from_hertz(hertz as u32).unwrap());
+    let mut decoder = Decoder::new(match hertz {
+        8_000 => silk::Output::Hz8000,
+        _ => silk::Output::Hz16000,
+    });
     let mut out = [0i16; 960];
     for (number, packet) in packets.iter().enumerate() {
         if packet.recovered {
@@ -284,7 +286,7 @@ fn a_lost_packet_is_recovered_from_the_copy_in_the_next() {
         assert!(recovered >= least, "only {recovered} packets recovered");
         replay_silk(fixture);
     }
-    // Through the decoder behind `Decode` as well.
+    // Through the whole Opus decoder as well.
     for fixture in [
         include_str!("fixtures/silk-wb-20-fec-recover.txt"),
         include_str!("fixtures/silk-nb-20-fec-recover.txt"),
@@ -310,7 +312,7 @@ fn lost_packets_are_concealed_as_the_reference_conceals_them() {
         assert!(lost * 12 > packets, "only {lost} of {packets} packets lost");
         assert_eq!(replay(fixture), packets);
     }
-    // Runs of several lost packets, at a rate the linear audio has not.
+    // Runs of several lost packets, at 12 kHz.
     let heavy = include_str!("fixtures/silk-mb-20-heavy-loss.txt");
     assert!(gaps(heavy).0 > 60);
     assert_eq!(replay_silk(heavy).0, 200);

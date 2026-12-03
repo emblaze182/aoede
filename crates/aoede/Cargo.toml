@@ -8,4 +8,3 @@ publish.workspace = true
 description = "An Opus codec written from scratch in Rust (RFC 6716, RFC 8251), optimised for speech at 8 and 16 kHz"
 
 [dependencies]
-aoede-audio = { path = "../aoede-audio" }

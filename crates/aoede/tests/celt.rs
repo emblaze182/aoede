@@ -9,7 +9,6 @@
 
 use aoede::silk::Output;
 use aoede::Decoder;
-use aoede_audio::{Decode, Rate};
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len() / 2)
@@ -37,10 +36,10 @@ fn replay(fixture: &str) -> Outcome {
     replay_with(fixture, false)
 }
 
-/// Replays a fixture; with `linear` through the decoder the linear audio
-/// uses, which reads past what cannot be heard at its rate and so has no
-/// final range to compare.
-fn replay_with(fixture: &str, linear: bool) -> Outcome {
+/// Replays a fixture; with `skipping` through a decoder made by
+/// `Decoder::new`, which at 16 kHz or less reads past what cannot be heard
+/// and so has no final range to compare.
+fn replay_with(fixture: &str, skipping: bool) -> Outcome {
     let mut lines = fixture.lines();
     let head: Vec<&str> = lines.next().unwrap().split(' ').collect();
     assert_eq!(head[0], "opus");
@@ -52,8 +51,8 @@ fn replay_with(fixture: &str, linear: bool) -> Outcome {
         _ => Output::Hz48000,
     };
     // A header that ends with " 2": the reference gave two channels out.
-    let mut decoder = if linear {
-        Decoder::new(Rate::from_hertz(head[6].parse().unwrap()).unwrap())
+    let mut decoder = if skipping {
+        Decoder::new(output)
     } else if head.get(7) == Some(&"2") {
         Decoder::two_channels(output)
     } else {
@@ -84,7 +83,7 @@ fn replay_with(fixture: &str, linear: bool) -> Outcome {
         } else {
             let samples = decoder.decode(&hex(fields[0]), &mut out).unwrap();
             let range: u32 = fields[1].parse().unwrap();
-            if !linear {
+            if !skipping {
                 assert_eq!(decoder.final_range(), range, "packet {number}: range");
             }
             samples
@@ -195,8 +194,8 @@ fn changes_of_mode_are_followed() {
     );
 }
 
-/// At 24 and 48 kHz the bands above 8 kHz are heard too, which the linear
-/// audio's rates cut off.
+/// At 24 and 48 kHz the bands above 8 kHz are heard too, which 8 and
+/// 16 kHz cut off.
 #[test]
 fn the_upper_bands_are_decoded() {
     all_within(
@@ -242,7 +241,7 @@ fn lost_celt_packets_are_concealed() {
 /// concealment.
 #[test]
 fn lost_packets_are_recovered_from_the_copy_in_the_next() {
-    for (name, fixture, linear) in [
+    for (name, fixture, skipping) in [
         (
             "hybrid-fb-20-recover-to-48",
             include_str!("fixtures/hybrid-fb-20-recover-to-48.txt"),
@@ -254,7 +253,7 @@ fn lost_packets_are_recovered_from_the_copy_in_the_next() {
             false,
         ),
         (
-            "hybrid-swb-20-recover-to-16, linear",
+            "hybrid-swb-20-recover-to-16, skipping",
             include_str!("fixtures/hybrid-swb-20-recover-to-16.txt"),
             true,
         ),
@@ -269,7 +268,7 @@ fn lost_packets_are_recovered_from_the_copy_in_the_next() {
             recovered >= 10,
             "{name}: only {recovered} packets recovered"
         );
-        let outcome = replay_with(fixture, linear);
+        let outcome = replay_with(fixture, skipping);
         println!("{name}: {outcome:?}");
         assert!(outcome.lost_db < -40.0, "{name}: {outcome:?}");
     }
@@ -299,8 +298,8 @@ fn frames_of_two_channels_in_silk_and_hybrid_are_decoded() {
     assert!(outcome.lost_db < -40.0, "{outcome:?}");
 }
 
-/// At the linear audio's rates CELT's part of a hybrid frame lies above
-/// what is given out, and the decoder for the linear audio reads past it.
+/// At 8 to 16 kHz CELT's part of a hybrid frame lies above what is given
+/// out, and a decoder made by `Decoder::new` reads past it.
 /// The samples must be what reading it gives.
 #[test]
 fn reading_past_the_unheard_part_of_hybrid_frames_changes_no_sample() {
@@ -317,11 +316,11 @@ fn reading_past_the_unheard_part_of_hybrid_frames_changes_no_sample() {
         fixture!("silk-wb-20-stereo-to-16", 100),
     ] {
         let full = replay_with(fixture, false);
-        let linear = replay_with(fixture, true);
-        println!("{name}: {linear:?}");
-        assert_eq!(linear.packets, packets, "{name}");
-        assert_eq!(linear.worst, full.worst, "{name}");
-        assert_eq!(linear.beyond_one, full.beyond_one, "{name}");
+        let skipping = replay_with(fixture, true);
+        println!("{name}: {skipping:?}");
+        assert_eq!(skipping.packets, packets, "{name}");
+        assert_eq!(skipping.worst, full.worst, "{name}");
+        assert_eq!(skipping.beyond_one, full.beyond_one, "{name}");
     }
 }
 

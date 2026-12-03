@@ -1,6 +1,6 @@
 # aoede
 
-An Opus codec written from scratch in Rust (RFC 6716, updated by RFC 8251), optimised for speech at 8 and 16 kHz. It has no dependencies outside this repository and no `unsafe` code.
+An Opus codec written from scratch in Rust (RFC 6716, updated by RFC 8251), optimised for speech at 8 and 16 kHz. It has no dependencies and no `unsafe` code.
 
 The name is that of the muse of voice and song.
 
@@ -53,13 +53,6 @@ Read the last column with care. It measures how close the decoded waveform is to
 
 Nothing is published on crates.io yet.
 
-## The crates
-
-| Crate | What it holds |
-|---|---|
-| `crates/aoede` | the Opus codec |
-| `crates/aoede-audio` | linear audio as the common form between codecs: the `Decode` and `Encode` traits, G.711, G.722 and conversion between 8 and 16 kHz |
-
 ## Building and testing
 
 Everything runs inside Docker through one script, so Rust need not be installed. Builds and tests run with no network and a read-only project folder.
@@ -67,7 +60,6 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 ```
 ./run test       all saved tests
 ./run lint       formatting, clippy and the dependency checks
-./run bench      benchmarks
 ./run fuzz 60    fuzz the decoder for 60 seconds
 ./run opus-ref   measure against libopus and the conformance vectors
 ```

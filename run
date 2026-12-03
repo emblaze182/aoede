@@ -22,7 +22,6 @@ case "${1:-help}" in
   lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
   fmt)     docker compose run --rm edit cargo fmt --all ;;
   fetch)   fetch ;;
-  bench)   in_docker cargo bench --workspace --all-features ;;
   fuzz)
     # Coverage-guided: ./run fuzz [seconds]. The decoder starts from packets
     # libopus made. The corpus and findings stay in the fuzz-out volume, at
@@ -70,7 +69,6 @@ Usage: ./run <command>
   fmt      Format the code (the only command that may change the project)
   fetch    Download crates and the advisory database. Runs by itself when
            Cargo.lock has changed; run it by hand for fresh advisories
-  bench    Run all benchmarks
   fuzz [SECONDS]
            Fuzz the decoder, starting from packets libopus made
   opus-ref [conformance|speed|speed-by-vector|speech-decode|encode|mutate [N]|all [N]]

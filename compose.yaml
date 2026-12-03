@@ -1,4 +1,4 @@
-# Three ways to run the same image. Builds, tests and benchmarks run in
+# Three ways to run the same image. Builds and tests run in
 # `dev`: no network and a read-only project folder, so a crate's build
 # script can neither send anything out nor change the source, `.git` or
 # `Cargo.lock`. Only `net` reaches the network, to download crates and the

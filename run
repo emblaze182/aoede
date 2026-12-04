@@ -35,7 +35,7 @@ case "${1:-help}" in
         -max_total_time=$seconds -artifact_prefix=fuzz/artifacts/opus/" ;;
   opus-ref)
     # The Opus reference rig: ./run opus-ref
-    # [conformance|speed|speed-by-vector|speech-decode|encode|mutate [N]|all [N]].
+    # [conformance|speed|speed-by-vector|speech-decode|encode|streams [N]|mutate [N]|all [N]].
     # Its own image, with libopus and the conformance vectors; its own
     # crates and lock file. The image is built on first use, which
     # downloads libopus and the vectors.
@@ -71,9 +71,10 @@ Usage: ./run <command>
            Cargo.lock has changed; run it by hand for fresh advisories
   fuzz [SECONDS]
            Fuzz the decoder, starting from packets libopus made
-  opus-ref [conformance|speed|speed-by-vector|speech-decode|encode|mutate [N]|all [N]]
+  opus-ref [conformance|speed|speed-by-vector|speech-decode|encode|streams [N]|mutate [N]|all [N]]
            Measure this codec and other Rust Opus codecs against libopus
-           and the conformance vectors
+           and the conformance vectors; streams: 1 to N calls in turn,
+           as a server has them
   opus-profile decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC] [SECONDS]
            Where a codec's time goes (perf)
   check    Run lint and test

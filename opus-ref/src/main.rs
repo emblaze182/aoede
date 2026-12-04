@@ -11,6 +11,7 @@
 //! opus-ref speed         time per packet, beside libopus
 //! opus-ref speed-by-vector   the same, vector by vector
 //! opus-ref encode        narrowband speech: each encoder beside libopus
+//! opus-ref streams [N]   1 to N calls in turn, state cold: ours beside libopus
 //! opus-ref mutate [N]    N damaged packets per decoder: panics and errors
 //! opus-ref all           all of the above
 //! ```
@@ -958,14 +959,148 @@ fn speech_decode() {
     println!();
 }
 
+/// Many calls on one core, as a server has them: 1, 10, 100 and so on up
+/// to `limit` pairs of a decoder and an encoder, mono, at 8 and at 16 kHz.
+/// In each round every pair in turn decodes its next packet of speech
+/// coded by libopus and encodes its next 20 ms of the speech, each pair
+/// starting at its own place in both. With many pairs, a pair's state and
+/// data have left the caches before its turn comes again; one pair is the
+/// warm loop of the other tables. libopus is run the same way by
+/// `ref_bench streams`. Every call is timed on its own, on both sides.
+fn streams(limit: usize) {
+    const PASSES: usize = 3;
+    // Calls of each kind in a pass, at least 20 rounds.
+    const CALLS: usize = 50_000;
+    let bit_file = scratch("streams.bit");
+    let pcm_file = scratch("streams.pcm");
+    for rate in [8_000u32, 16_000] {
+        let bitrate = rate * 3 / 2;
+        let speech = speech(rate);
+        let stream = speech_stream(rate, bitrate);
+        std::fs::write(&bit_file, &stream).unwrap();
+        std::fs::write(&pcm_file, pcm_bytes(&speech)).unwrap();
+        let list = packets(&stream);
+        let frames: Vec<&[i16]> = speech.chunks_exact(rate as usize / 50).collect();
+        println!(
+            "## Many streams in turn: {} kHz mono, {} kbit/s, ns per call, best of {PASSES} passes\n",
+            rate / 1000,
+            bitrate / 1000
+        );
+        let mut sizes = String::new();
+        let mut rows = Vec::new();
+        let mut count = 1;
+        while count <= limit.max(1) {
+            let rounds = (CALLS / count).max(20);
+            let (mut ours_decode, mut ours_encode) = (u64::MAX, u64::MAX);
+            let (mut ref_decode, mut ref_encode) = (u64::MAX, u64::MAX);
+            for _ in 0..PASSES {
+                let (decode, encode) = streams_pass(count, rounds, rate, bitrate, &list, &frames);
+                ours_decode = ours_decode.min(decode);
+                ours_encode = ours_encode.min(encode);
+                let output = Command::new(tool("ref_bench"))
+                    .args([
+                        "streams",
+                        bit_file.to_str().unwrap(),
+                        pcm_file.to_str().unwrap(),
+                        &rate.to_string(),
+                        &bitrate.to_string(),
+                        &count.to_string(),
+                        &rounds.to_string(),
+                    ])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                let field = |name: &str| -> u64 {
+                    text.split_whitespace()
+                        .find_map(|part| part.strip_prefix(name))
+                        .and_then(|number| number.parse().ok())
+                        .unwrap_or(0)
+                };
+                ref_decode = ref_decode.min(field("decode_ns="));
+                ref_encode = ref_encode.min(field("encode_ns="));
+                if sizes.is_empty() {
+                    sizes = format!(
+                        "State of one stream, bytes: ours {} to decode and {} to encode, libopus {} and {}.\n",
+                        std::mem::size_of::<ours::Decoder>(),
+                        std::mem::size_of::<ours::Encoder>(),
+                        field("decoder_bytes="),
+                        field("encoder_bytes="),
+                    );
+                }
+            }
+            rows.push(format!(
+                "| {count} | {ours_decode} ({:.2} x) | {ref_decode} | {ours_encode} ({:.2} x) | {ref_encode} |",
+                ours_decode as f64 / ref_decode.max(1) as f64,
+                ours_encode as f64 / ref_encode.max(1) as f64,
+            ));
+            count *= 10;
+        }
+        println!("{sizes}");
+        println!("| Streams | Decode, ours | Decode, libopus | Encode, ours | Encode, libopus |");
+        println!("|---|---|---|---|---|");
+        for row in rows {
+            println!("{row}");
+        }
+        println!();
+    }
+    for file in [bit_file, pcm_file] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// One pass of `streams` for our own codec: the mean ns of a decoded packet
+/// and of an encoded frame.
+fn streams_pass(
+    count: usize,
+    rounds: usize,
+    rate: u32,
+    bitrate: u32,
+    list: &[(u32, &[u8])],
+    frames: &[&[i16]],
+) -> (u64, u64) {
+    let decoder_of = codecs::decoders()[0].1;
+    let encoder_of = codecs::encoders()[0].1;
+    let mut pairs: Vec<(Box<dyn Decode>, Box<dyn codecs::Encode>, usize)> = (0..count)
+        .map(|stream| {
+            (
+                decoder_of(rate, 1).unwrap(),
+                encoder_of(rate, 1, bitrate).unwrap(),
+                stream * list.len() / count,
+            )
+        })
+        .collect();
+    let (mut pcm, mut packet) = (Vec::new(), Vec::new());
+    let (mut decode_ns, mut encode_ns) = (0u64, 0u64);
+    for round in 0..=rounds {
+        for (decoder, encoder, start) in &mut pairs {
+            let at = *start + round;
+            pcm.clear();
+            packet.clear();
+            let t0 = Instant::now();
+            let _ = decoder.decode(list[at % list.len()].1, &mut pcm);
+            let t1 = Instant::now();
+            let _ = encoder.encode(frames[at % frames.len()], &mut packet);
+            let t2 = Instant::now();
+            if round > 0 {
+                decode_ns += (t1 - t0).as_nanos() as u64;
+                encode_ns += (t2 - t1).as_nanos() as u64;
+            }
+        }
+    }
+    let calls = (count * rounds) as u64;
+    (decode_ns / calls, encode_ns / calls)
+}
+
 /// Runs one decoder or encoder over and over for `seconds`, for a profiler
 /// to watch: the decoder on the SILK vectors 02 to 04 at 8 kHz mono, or on
 /// all 12 at 48 kHz stereo with `wide`, or on speech coded by libopus at
 /// `speech_rate`, decoded at that rate; the encoder on the narrowband
 /// speech at 12 kbit/s. `name` is the start of a codec's name in the tables.
 fn spin(what: &str, name: &str, seconds: u64, wide: bool, speech_rate: Option<u32>) {
-    let until = Instant::now() + std::time::Duration::from_secs(seconds);
+    let span = std::time::Duration::from_secs(seconds);
+    let begun: Instant;
     let mut passes = 0u64;
+    let mut done = 0u64;
     if what == "decode" {
         let Some((_, make)) = codecs::decoders()
             .into_iter()
@@ -1010,12 +1145,15 @@ fn spin(what: &str, name: &str, seconds: u64, wide: bool, speech_rate: Option<u3
                 .collect()
         };
         let mut frame = Vec::new();
-        while Instant::now() < until {
+        // The clock starts once the input is ready.
+        begun = Instant::now();
+        while begun.elapsed() < span {
             for stream in &streams {
                 let mut decoder = make(rate, channels).unwrap();
                 for (_, packet) in packets(stream) {
                     frame.clear();
                     let _ = decoder.decode(packet, &mut frame);
+                    done += 1;
                 }
             }
             passes += 1;
@@ -1034,16 +1172,21 @@ fn spin(what: &str, name: &str, seconds: u64, wide: bool, speech_rate: Option<u3
             .unwrap_or(8_000);
         let speech = speech(rate);
         let mut packet = Vec::new();
-        while Instant::now() < until {
+        begun = Instant::now();
+        while begun.elapsed() < span {
             let mut encoder = make(rate, 1, rate * 3 / 2).unwrap();
             for frame in speech.chunks_exact(rate as usize / 50) {
                 packet.clear();
                 let _ = encoder.encode(frame, &mut packet);
+                done += 1;
             }
             passes += 1;
         }
     }
-    eprintln!("{passes} passes");
+    eprintln!(
+        "{passes} passes, {} ns per packet",
+        begun.elapsed().as_nanos() as u64 / done.max(1)
+    );
 }
 
 /// A small generator, so a run repeats exactly (xorshift64*).
@@ -1160,6 +1303,12 @@ fn main() {
         Some("encode") => encode(),
         Some("mutate") => mutate(count),
         Some("speech-decode") => speech_decode(),
+        Some("streams") => streams(
+            arguments
+                .get(1)
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(1_000),
+        ),
         Some("spin-decode")
         | Some("spin-decode-wide")
         | Some("spin-decode-speech")
@@ -1193,11 +1342,12 @@ fn main() {
             speed();
             speech_decode();
             encode();
+            streams(1_000);
             mutate(count);
         }
         _ => {
             eprintln!(
-                "usage: opus-ref conformance | speed | speed-by-vector | speech-decode | encode | mutate [N] | all [N]"
+                "usage: opus-ref conformance | speed | speed-by-vector | speech-decode | encode | streams [N] | mutate [N] | all [N]"
             );
             std::process::exit(2);
         }

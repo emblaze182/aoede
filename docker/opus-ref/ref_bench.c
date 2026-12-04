@@ -3,6 +3,7 @@
  *
  *   ref_bench decode FILE.bit RATE CHANNELS ROUNDS
  *   ref_bench encode FILE.pcm RATE CHANNELS BITRATE ROUNDS OUT.bit
+ *   ref_bench streams FILE.bit FILE.pcm RATE BITRATE COUNT ROUNDS
  *
  * FILE.bit is in opus_demo's format: for each packet a 4-byte big-endian
  * length, a 4-byte big-endian final range, then the packet. FILE.pcm is
@@ -14,6 +15,15 @@
  *
  * where a frame is one packet decoded, or one 20 ms frame encoded, and the
  * time is the best of ROUNDS passes over the whole stream.
+ *
+ * `streams` holds COUNT pairs of a decoder and an encoder, mono at RATE,
+ * as a server holds one pair for each call. In each round every pair in
+ * turn decodes its next packet of FILE.bit and encodes its next 20 ms of
+ * FILE.pcm, each pair starting at its own place in both. A first round is
+ * not timed. Prints the mean time of one packet decoded and one frame
+ * encoded, and the bytes of state of each:
+ *
+ *   decode_ns=X encode_ns=Y decoder_bytes=A encoder_bytes=B
  */
 #include <opus.h>
 #include <stdint.h>
@@ -126,7 +136,73 @@ int main(int argc, char **argv) {
                (unsigned long long)(frames ? best / (uint64_t)frames : 0));
         return 0;
     }
+    if (argc >= 8 && strcmp(argv[1], "streams") == 0) {
+        size_t bit_length, pcm_length;
+        unsigned char *bits = read_file(argv[2], &bit_length);
+        unsigned char *pcm_bytes = read_file(argv[3], &pcm_length);
+        int rate = atoi(argv[4]), bitrate = atoi(argv[5]);
+        long count = atol(argv[6]), rounds = atol(argv[7]);
+        /* Where each packet starts, and its length. */
+        long packets = 0;
+        for (size_t at = 0; at + 8 <= bit_length; packets++) {
+            uint32_t size = be32(bits + at);
+            if (at + 8 + size > bit_length) break;
+            at += 8 + size;
+        }
+        const unsigned char **packet = malloc(sizeof *packet * (size_t)packets);
+        opus_int32 *length = malloc(sizeof *length * (size_t)packets);
+        for (long index = 0, at = 0; index < packets; index++) {
+            length[index] = (opus_int32)be32(bits + at);
+            packet[index] = bits + at + 8;
+            at += 8 + length[index];
+        }
+        int frame = rate / 50;
+        long frames = (long)(pcm_length / 2 / (size_t)frame);
+        if (packets == 0 || frames == 0 || count < 1) { fprintf(stderr, "streams: no input\n"); return 1; }
+        const opus_int16 *samples = (const opus_int16 *)pcm_bytes;
+        OpusDecoder **decoders = malloc(sizeof *decoders * (size_t)count);
+        OpusEncoder **encoders = malloc(sizeof *encoders * (size_t)count);
+        long *start = malloc(sizeof *start * (size_t)count);
+        for (long stream = 0; stream < count; stream++) {
+            int error;
+            decoders[stream] = opus_decoder_create(rate, 1, &error);
+            if (error != OPUS_OK) { fprintf(stderr, "decoder: %s\n", opus_strerror(error)); return 1; }
+            encoders[stream] = opus_encoder_create(rate, 1, OPUS_APPLICATION_VOIP, &error);
+            if (error != OPUS_OK) { fprintf(stderr, "encoder: %s\n", opus_strerror(error)); return 1; }
+            opus_encoder_ctl(encoders[stream], OPUS_SET_BITRATE(bitrate));
+            start[stream] = stream * packets / count;
+        }
+        static opus_int16 out[5760];
+        unsigned char coded[1500];
+        uint64_t decode_ns = 0, encode_ns = 0;
+        for (long round = 0; round <= rounds; round++) {
+            for (long stream = 0; stream < count; stream++) {
+                long at = start[stream] + round;
+                long p = at % packets, f = at % frames;
+                uint64_t t0 = now_ns();
+                opus_decode(decoders[stream], length[p] ? packet[p] : NULL, length[p], out, 5760, 0);
+                uint64_t t1 = now_ns();
+                opus_encode(encoders[stream], samples + (size_t)f * (size_t)frame, frame, coded,
+                            sizeof coded);
+                uint64_t t2 = now_ns();
+                if (round > 0) {
+                    decode_ns += t1 - t0;
+                    encode_ns += t2 - t1;
+                }
+            }
+        }
+        uint64_t calls = (uint64_t)count * (uint64_t)(rounds > 0 ? rounds : 1);
+        printf("decode_ns=%llu encode_ns=%llu decoder_bytes=%d encoder_bytes=%d\n",
+               (unsigned long long)(decode_ns / calls), (unsigned long long)(encode_ns / calls),
+               opus_decoder_get_size(1), opus_encoder_get_size(1));
+        for (long stream = 0; stream < count; stream++) {
+            opus_decoder_destroy(decoders[stream]);
+            opus_encoder_destroy(encoders[stream]);
+        }
+        return 0;
+    }
     fprintf(stderr, "usage: ref_bench decode FILE.bit RATE CHANNELS ROUNDS\n"
-                    "       ref_bench encode FILE.pcm RATE CHANNELS BITRATE ROUNDS OUT.bit\n");
+                    "       ref_bench encode FILE.pcm RATE CHANNELS BITRATE ROUNDS OUT.bit\n"
+                    "       ref_bench streams FILE.bit FILE.pcm RATE BITRATE COUNT ROUNDS\n");
     return 2;
 }

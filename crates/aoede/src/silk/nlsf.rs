@@ -347,10 +347,90 @@ pub(crate) fn inverse_gain_q30(coefficients_q12: &[i16]) -> i32 {
 
 // ---- The encoder's side ----
 
+/// Steps of the grid on which the root search looks for a change of sign,
+/// from frequency zero to half the rate, and the angle of one; and the
+/// halvings of a step that holds a root before the line through its ends
+/// gives the root. The result is Q15, 128 to a step.
+const STEPS: usize = 256;
+const STEP_ANGLE: f64 = core::f64::consts::PI / STEPS as f64;
+const HALVINGS: usize = 4;
+
+/// The cosine of each step of the grid, `cos(pi k / 256)`, as the build
+/// image's maths library gives it.
+#[allow(clippy::approx_constant)] // Values of the grid, not constants used.
+#[rustfmt::skip]
+const GRID: [f64; STEPS + 1] = [
+    1.0, 0.9999247018391445, 0.9996988186962042, 0.9993223845883495, 0.9987954562051724,
+    0.9981181129001492, 0.9972904566786902, 0.996312612182778, 0.9951847266721969,
+    0.9939069700023561, 0.99247953459871, 0.99090263542778, 0.989176509964781, 0.9873014181578584,
+    0.9852776423889412, 0.9831054874312163, 0.9807852804032304, 0.9783173707196277,
+    0.9757021300385286, 0.9729399522055602, 0.970031253194544, 0.9669764710448521,
+    0.9637760657954398, 0.9604305194155658, 0.9569403357322088, 0.9533060403541939,
+    0.9495281805930367, 0.9456073253805213, 0.9415440651830208, 0.937339011912575,
+    0.932992798834739, 0.9285060804732156, 0.9238795325112867, 0.9191138516900578,
+    0.9142097557035307, 0.9091679830905224, 0.9039892931234433, 0.8986744656939538,
+    0.8932243011955153, 0.8876396204028539, 0.881921264348355, 0.8760700941954066,
+    0.8700869911087115, 0.8639728561215868, 0.8577286100002721, 0.8513551931052652,
+    0.8448535652497071, 0.8382247055548381, 0.8314696123025452, 0.8245893027850253,
+    0.8175848131515837, 0.8104571982525948, 0.8032075314806449, 0.7958369046088836,
+    0.7883464276266063, 0.7807372285720945, 0.773010453362737, 0.765167265622459,
+    0.7572088465064846, 0.7491363945234594, 0.7409511253549591, 0.7326542716724128,
+    0.724247082951467, 0.7157308252838186, 0.7071067811865476, 0.6983762494089729,
+    0.6895405447370669, 0.6806009977954531, 0.6715589548470183, 0.6624157775901718,
+    0.6531728429537768, 0.6438315428897915, 0.6343932841636455, 0.6248594881423865,
+    0.6152315905806268, 0.6055110414043255, 0.5956993044924335, 0.5857978574564389,
+    0.5758081914178453, 0.5657318107836132, 0.5555702330196023, 0.5453249884220465,
+    0.5349976198870973, 0.5245896826784688, 0.5141027441932217, 0.5035383837257176,
+    0.4928981922297841, 0.48218377207912283, 0.4713967368259978, 0.46053871095824,
+    0.4496113296546066, 0.4386162385385277, 0.4275550934302822, 0.4164295600976373,
+    0.40524131400498986, 0.3939920400610481, 0.38268343236508984, 0.3713171939518376,
+    0.3598950365349883, 0.3484186802494345, 0.33688985339222005, 0.325310292162263,
+    0.3136817403988916, 0.3020059493192282, 0.29028467725446233, 0.27851968938505306,
+    0.2667127574748984, 0.2548656596045146, 0.24298017990326398, 0.23105810828067128,
+    0.21910124015686977, 0.20711137619221856, 0.19509032201612833, 0.18303988795514106,
+    0.17096188876030136, 0.1588581433338614, 0.14673047445536175, 0.13458070850712622,
+    0.12241067519921628, 0.11022220729388318, 0.09801714032956077, 0.08579731234443988,
+    0.07356456359966745, 0.06132073630220865, 0.049067674327418126, 0.03680722294135899,
+    0.024541228522912264, 0.012271538285719944, 6.123233995736766e-17, -0.012271538285719823,
+    -0.024541228522912142, -0.036807222941358866, -0.04906767432741801, -0.06132073630220853,
+    -0.07356456359966733, -0.08579731234443976, -0.09801714032956065, -0.11022220729388306,
+    -0.12241067519921615, -0.1345807085071261, -0.14673047445536164, -0.15885814333386128,
+    -0.17096188876030124, -0.18303988795514092, -0.1950903220161282, -0.20711137619221845,
+    -0.21910124015686966, -0.23105810828067114, -0.24298017990326387, -0.2548656596045145,
+    -0.2667127574748983, -0.27851968938505295, -0.29028467725446216, -0.3020059493192281,
+    -0.3136817403988914, -0.32531029216226287, -0.33688985339221994, -0.3484186802494344,
+    -0.35989503653498817, -0.3713171939518375, -0.3826834323650897, -0.393992040061048,
+    -0.40524131400498975, -0.416429560097637, -0.42755509343028186, -0.4386162385385274,
+    -0.4496113296546067, -0.46053871095824006, -0.4713967368259977, -0.4821837720791227,
+    -0.492898192229784, -0.5035383837257175, -0.5141027441932217, -0.5245896826784687,
+    -0.534997619887097, -0.5453249884220462, -0.555570233019602, -0.5657318107836132,
+    -0.5758081914178453, -0.5857978574564389, -0.5956993044924334, -0.6055110414043254,
+    -0.6152315905806267, -0.6248594881423862, -0.6343932841636454, -0.6438315428897913,
+    -0.6531728429537765, -0.6624157775901719, -0.6715589548470184, -0.680600997795453,
+    -0.6895405447370669, -0.6983762494089728, -0.7071067811865475, -0.7157308252838186,
+    -0.7242470829514668, -0.7326542716724127, -0.7409511253549589, -0.7491363945234591,
+    -0.7572088465064846, -0.765167265622459, -0.773010453362737, -0.7807372285720945,
+    -0.7883464276266062, -0.7958369046088835, -0.8032075314806448, -0.8104571982525947,
+    -0.8175848131515836, -0.8245893027850251, -0.8314696123025453, -0.8382247055548381,
+    -0.8448535652497071, -0.8513551931052652, -0.857728610000272, -0.8639728561215867,
+    -0.8700869911087113, -0.8760700941954065, -0.8819212643483549, -0.8876396204028538,
+    -0.8932243011955152, -0.8986744656939539, -0.9039892931234433, -0.9091679830905224,
+    -0.9142097557035307, -0.9191138516900578, -0.9238795325112867, -0.9285060804732155,
+    -0.9329927988347388, -0.9373390119125748, -0.9415440651830207, -0.9456073253805212,
+    -0.9495281805930367, -0.9533060403541939, -0.9569403357322088, -0.9604305194155658,
+    -0.9637760657954398, -0.9669764710448521, -0.970031253194544, -0.9729399522055601,
+    -0.9757021300385285, -0.9783173707196275, -0.9807852804032304, -0.9831054874312163,
+    -0.9852776423889412, -0.9873014181578584, -0.989176509964781, -0.99090263542778,
+    -0.99247953459871, -0.9939069700023561, -0.9951847266721968, -0.996312612182778,
+    -0.9972904566786902, -0.9981181129001492, -0.9987954562051724, -0.9993223845883495,
+    -0.9996988186962042, -0.9999247018391445, -1.0,
+];
+
 /// The line spectral frequencies, in Q15, of a predictor `a` (a sample is
 /// predicted as the sum of `a[j]` times the sample `j + 1` back). None if
 /// the predictor's roots cannot all be found, as for an unstable one.
 pub(crate) fn from_predictor(a: &[f64]) -> Option<[i16; MAX_ORDER]> {
+    const _: () = assert!(GRID.len() == STEPS + 1);
     let order = a.len();
     let half = order / 2;
     // The filter 1 - sum a z^-j, and its two mirror sums; a root at the
@@ -394,42 +474,57 @@ pub(crate) fn from_predictor(a: &[f64]) -> Option<[i16; MAX_ORDER]> {
         g[0] + x * b1 - b2
     };
 
-    // The roots of the two take turns from frequency zero up.
+    // The roots of the two take turns from frequency zero up. Each is
+    // found in the angle: at `angle` past the start of a step of the grid,
+    // the cosine is the start's turned by that angle, whose own cosine and
+    // sine short series give to the precision of f64 over a step.
     let mut nlsf = [0i16; MAX_ORDER];
     let mut found = 0;
     let mut which = 0;
-    const STEPS: usize = 256;
-    let cosine = |step: usize| (core::f64::consts::PI * step as f64 / STEPS as f64).cos();
-    let mut low = cosine(0);
-    let mut low_value = value(which, low);
+    let mut low_angle = 0.0;
+    let mut low_value = value(which, GRID[0]);
     let mut step = 1;
     while step <= STEPS && found < order {
-        let high = cosine(step);
-        let high_value = value(which, high);
+        let high_value = value(which, GRID[step]);
         if low_value * high_value <= 0.0 && low_value != high_value {
-            // A root between the two: halved down to it.
-            let (mut a_x, mut a_v, mut b_x) = (low, low_value, high);
-            for _ in 0..24 {
-                let middle = 0.5 * (a_x + b_x);
-                let middle_value = value(which, middle);
-                if a_v * middle_value <= 0.0 {
-                    b_x = middle;
-                } else {
-                    a_x = middle;
-                    a_v = middle_value;
-                }
+            // A root in this step: halved a few times, by selects and not
+            // by a branch on the sign, which the processor could not
+            // foresee; then the line through what is left. The sine of
+            // the step's start is the cosine a quarter turn away.
+            let (start_cos, start_sin) = (GRID[step - 1], GRID[(step - 1).abs_diff(STEPS / 2)]);
+            let turned = |angle: f64| {
+                let square = angle * angle;
+                let cos = 1.0 - square * (0.5 - square * (1.0 / 24.0));
+                let sin = angle * (1.0 - square * (1.0 / 6.0 - square * (1.0 / 120.0)));
+                start_cos * cos - start_sin * sin
+            };
+            let (mut a_angle, mut a_v) = (low_angle, low_value);
+            let (mut b_angle, mut b_v) = (STEP_ANGLE, high_value);
+            for _ in 0..HALVINGS {
+                let middle = 0.5 * (a_angle + b_angle);
+                let middle_value = value(which, turned(middle));
+                let below = a_v * middle_value <= 0.0;
+                b_angle = if below { middle } else { b_angle };
+                b_v = if below { middle_value } else { b_v };
+                a_angle = if below { a_angle } else { middle };
+                a_v = if below { a_v } else { middle_value };
             }
-            let root = 0.5 * (a_x + b_x);
-            let frequency = root.clamp(-1.0, 1.0).acos() / core::f64::consts::PI;
-            nlsf[found] = (frequency * 32_768.0).round().clamp(1.0, 32_767.0) as i16;
+            let angle = if a_v == b_v {
+                0.5 * (a_angle + b_angle)
+            } else {
+                a_angle + (b_angle - a_angle) * a_v / (a_v - b_v)
+            };
+            // In Q15 of half the rate, a step of the grid is 128.
+            let q15 = (step - 1) as f64 * 128.0 + angle * (32_768.0 / core::f64::consts::PI);
+            nlsf[found] = q15.round().clamp(1.0, 32_767.0) as i16;
             found += 1;
             // The other polynomial's next root lies beyond this one,
             // maybe in the same step.
             which ^= 1;
-            low = root;
-            low_value = value(which, low);
+            low_angle = angle;
+            low_value = value(which, turned(angle));
         } else {
-            low = high;
+            low_angle = 0.0;
             low_value = high_value;
             step += 1;
         }
@@ -530,5 +625,113 @@ impl Book {
             }
         }
         chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The roots as exactly as f64 finds them: the same polynomials,
+    /// a grid four times finer, and halving until the bracket no longer
+    /// shrinks.
+    fn exact_roots(a: &[f64]) -> Vec<f64> {
+        let order = a.len();
+        let mut c = [0f64; MAX_ORDER + 2];
+        c[0] = 1.0;
+        for (to, &from) in c[1..=order].iter_mut().zip(a) {
+            *to = -from;
+        }
+        let (mut p, mut q) = ([0f64; MAX_ORDER + 1], [0f64; MAX_ORDER + 1]);
+        for k in 0..=order {
+            let sum = c[k] + c[order + 1 - k];
+            let difference = c[k] - c[order + 1 - k];
+            p[k] = if k == 0 { sum } else { sum - p[k - 1] };
+            q[k] = if k == 0 {
+                difference
+            } else {
+                difference + q[k - 1]
+            };
+        }
+        // Each polynomial straight from its coefficients, in z on the
+        // unit circle: the real part of z^-half times it, as a sum of
+        // cosines.
+        let half = order / 2;
+        let value = |poly: &[f64; MAX_ORDER + 1], angle: f64| {
+            let mut sum = poly[half];
+            for m in 1..=half {
+                sum += 2.0 * poly[half - m] * (m as f64 * angle).cos();
+            }
+            sum
+        };
+        let mut roots = Vec::new();
+        for poly in [&p, &q] {
+            const STEPS: usize = 1_024;
+            let at = |step: usize| core::f64::consts::PI * step as f64 / STEPS as f64;
+            for step in 0..STEPS {
+                let (mut low, mut high) = (at(step), at(step + 1));
+                let mut low_value = value(poly, low);
+                if low_value * value(poly, high) > 0.0 {
+                    continue;
+                }
+                loop {
+                    let middle = 0.5 * (low + high);
+                    if middle <= low || middle >= high {
+                        break;
+                    }
+                    let middle_value = value(poly, middle);
+                    if low_value * middle_value <= 0.0 {
+                        high = middle;
+                    } else {
+                        low = middle;
+                        low_value = middle_value;
+                    }
+                }
+                roots.push(0.5 * (low + high) / core::f64::consts::PI);
+            }
+        }
+        roots.sort_by(f64::total_cmp);
+        roots
+    }
+
+    /// Filters made from frequencies spread at random over the band,
+    /// none nearer its neighbour than about 100 Hz at 8 kHz, as the
+    /// decoder makes them; the search finds each frequency to a step of
+    /// Q15 of the exact one.
+    #[test]
+    fn the_roots_are_found_to_a_step_of_q15() {
+        let mut seed = 3u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let (mut roots, mut off) = (0, 0);
+        for order in [10, 16] {
+            for _ in 0..2_000 {
+                let mut nlsf = [0i16; MAX_ORDER];
+                let room = 32_768 - (order as u32 + 1) * 800;
+                let mut cuts: Vec<u32> = (0..order).map(|_| next() % room).collect();
+                cuts.sort_unstable();
+                for (at, cut) in cuts.iter().enumerate() {
+                    nlsf[at] = (cut + (at as u32 + 1) * 800) as i16;
+                }
+                let mut a_q12 = [0i16; MAX_ORDER];
+                coefficients(&nlsf[..order], &mut a_q12);
+                let a: Vec<f64> = a_q12[..order]
+                    .iter()
+                    .map(|&value| f64::from(value) / 4096.0)
+                    .collect();
+                let found = from_predictor(&a).expect("every root found");
+                let exact = exact_roots(&a);
+                assert_eq!(exact.len(), order);
+                for (&got, &want) in found[..order].iter().zip(&exact) {
+                    let want = (want * 32_768.0).round().clamp(1.0, 32_767.0) as i16;
+                    assert!((got - want).abs() <= 1, "order {order}: {got} for {want}");
+                    roots += 1;
+                    off += usize::from(got != want);
+                }
+            }
+        }
+        println!("{off} of {roots} roots a step off");
     }
 }

@@ -26,22 +26,22 @@ The last line is fast because the decoder skips the part of a hybrid frame that 
 
 **Decoding everything.** Over all 12 conformance vectors at 48 kHz stereo, which are mostly music, aoede takes 14942 ns a packet (0.80 of libopus's 18671). `opus1` is faster there, at 10441 (0.56). This codec is tuned for speech.
 
-**Encoding speech.** 60 s of speech in 20 ms packets. libopus decodes every packet.
+**Encoding speech.** 60 s of speech in 20 ms packets. libopus decodes every packet. Each time is the best of three runs of the rig.
 
 | Input, bitrate asked | Encoder | ns per packet | kbit/s made | Signal to noise by frame, dB |
 |---|---|---|---|---|
-| 8 kHz, 12 kbit/s | libopus | 41520 | 10.5 | 8.8 |
-| | aoede | 23807 (0.57) | 11.7 | 14.0 |
-| | opus1 | 24796 (0.60) | 10.5 | 8.8 |
-| 8 kHz, 20 kbit/s | libopus | 41695 | 17.3 | 9.6 |
-| | aoede | 24772 (0.59) | 19.5 | 20.8 |
-| | opus1 | 25595 (0.61) | 17.6 | 9.6 |
-| 16 kHz, 16 kbit/s | libopus | 86292 | 14.4 | 9.1 |
-| | aoede | 48104 (0.56) | 15.7 | 13.3 |
-| | opus1 | 47103 (0.55) | 14.4 | 9.1 |
-| 16 kHz, 24 kbit/s | libopus | 87532 | 21.2 | 9.9 |
-| | aoede | 48685 (0.56) | 23.8 | 17.5 |
-| | opus1 | 47921 (0.55) | 21.5 | 9.9 |
+| 8 kHz, 12 kbit/s | libopus | 43578 | 10.5 | 8.8 |
+| | aoede | 15841 (0.36) | 11.7 | 14.0 |
+| | opus1 | 25529 (0.59) | 10.5 | 8.8 |
+| 8 kHz, 20 kbit/s | libopus | 43040 | 17.3 | 9.6 |
+| | aoede | 16484 (0.38) | 19.5 | 20.8 |
+| | opus1 | 27155 (0.63) | 17.6 | 9.6 |
+| 16 kHz, 16 kbit/s | libopus | 90111 | 14.4 | 9.1 |
+| | aoede | 30173 (0.33) | 15.7 | 13.3 |
+| | opus1 | 48811 (0.54) | 14.4 | 9.1 |
+| 16 kHz, 24 kbit/s | libopus | 93080 | 21.2 | 9.9 |
+| | aoede | 30803 (0.33) | 23.8 | 17.5 |
+| | opus1 | 49259 (0.53) | 21.5 | 9.9 |
 
 Read the last column with care. It measures how close the decoded waveform is to the source, which is what this encoder aims at; it is not a listening test. aoede also makes packets about a tenth larger for the same bitrate asked, which accounts for part of the gain. The spectral distance to the source is about the same for all three encoders.
 

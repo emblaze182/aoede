@@ -63,10 +63,12 @@ const COPIES_FROM: u32 = 7_500;
 /// that are then left out in a row.
 const QUIET_BEFORE_UNSENT: u32 = 200;
 const MOST_UNSENT: u32 = 400;
-/// Ways of choosing the last pulses that are kept open at once, and how
-/// many samples a pulse stays open.
+/// Ways of choosing the last pulses that are kept open at once (the
+/// quantiser is written for two), and how many samples a pulse stays open.
 const PATHS: usize = 2;
 const DELAY: usize = 8;
+/// Samples in the longest quarter of a frame: 5 ms at 16 kHz.
+const MAX_QUARTER: usize = MAX_FRAME / 4;
 /// How fast the quantiser's step follows the bits made: its logarithm
 /// moves by this for a frame of twice the bits asked.
 const FOLLOW: f32 = 0.05;
@@ -555,21 +557,21 @@ impl Encoder {
         // An excitation's value for a pulse, before its sign is drawn.
         let level = |pulse: i32| (pulse << 14) - pulse.signum() * (80 << 4) + offset_q14;
 
-        // The decoder's state, in copies that this frame's samples move.
-        // What depends on the last few pulses is held once for each way
-        // of choosing them that is still open.
+        // The decoder's state as this frame's samples move it. What
+        // depends on the last few pulses is held once for each way of
+        // choosing them that is still open; `rank` names the places of the
+        // open ways, the best first.
         let mut last_gain_q16 = decoder.last_gain_q16;
         let mut whitened = [0i16; MAX_MEMORY];
         let mut residual_q15 = [0i32; MAX_MEMORY + MAX_FRAME];
         let mut residual_at = memory;
-        let mut paths = [Path::default(); PATHS];
+        let mut ways = [Way::new(), Way::new()];
+        let mut rank = [0usize, 1];
         let mut live = 1;
-        paths[0].seed = u32::from(indices.seed);
+        ways[0].seed = u32::from(indices.seed);
         for back in 0..MAX_ORDER {
-            paths[0].lpc[back] = decoder.lpc_q14[MAX_ORDER - 1 - back];
-        }
-        for back in 0..MAX_ORDER {
-            paths[0].error[back] = error[MAX_ORDER - 1 - back];
+            ways[0].lpc[MAX_QUARTER + back] = decoder.lpc_q14[MAX_ORDER - 1 - back];
+            ways[0].error[MAX_QUARTER + back] = error[MAX_ORDER - 1 - back];
         }
 
         for k in 0..subframes {
@@ -577,11 +579,18 @@ impl Encoder {
             let gain_q16 = control.gains_q16[k];
             let mut inverse_gain_q31 = inverse_q(gain_q16, 47);
             let start = k * subframe;
+            if k > 0 {
+                // The last quarter's newest samples go back to the top.
+                let way = &mut ways[rank[0]];
+                let from = MAX_QUARTER - subframe;
+                way.lpc.copy_within(from..from + MAX_ORDER, MAX_QUARTER);
+                way.error.copy_within(from..from + MAX_ORDER, MAX_QUARTER);
+            }
             let rescale_q16 = if gain_q16 == last_gain_q16 {
                 1 << 16
             } else {
                 let scale = divide_q(last_gain_q16, gain_q16, 16);
-                for state in &mut paths[0].lpc {
+                for state in &mut ways[rank[0]].lpc[MAX_QUARTER..] {
                     *state = mul_w32(scale, *state);
                 }
                 scale
@@ -618,21 +627,32 @@ impl Encoder {
             // the errors before it. Without this the errors come back
             // through the filter as something more to quantise, and at a
             // low rate that feeds itself.
+            //
+            // The newest error is the last to be known, so its term is
+            // added last: `shape[0]` for it, and `older` for the 15 before
+            // it, which the processor sums while that one is still made.
             let mut shape = [0f32; MAX_ORDER];
             let mut widen = to_state as f32 / 4096.0;
             for (to, &coefficient) in shape.iter_mut().zip(a_q12) {
                 widen *= SHAPE;
                 *to = f32::from(coefficient) * widen;
             }
+            let mut older = [0f32; MAX_ORDER];
+            older[..MAX_ORDER - 1].copy_from_slice(&shape[1..]);
+            let from_state = f64::from(gain_q16) / (1u64 << 30) as f64;
             let taps = &control.ltp_q14[k];
-            // A sample leaves the open ways once `DELAY` more are chosen.
-            let mut give = |path: &Path, slot: usize, to: usize, residual_q15: &mut [i32]| {
-                pulses[to] = path.pulses[slot];
+            // A sample of the quarter leaves the open ways once `DELAY`
+            // more are chosen.
+            let mut give = |way: &Way, at: usize, residual_q15: &mut [i32]| {
+                let to = start + at;
+                pulses[to] = way.pulses[DELAY + at];
                 if voiced {
-                    residual_q15[memory + to] = path.driven[slot] << 1;
+                    residual_q15[memory + to] = way.driven[DELAY + at] << 1;
                 }
-                expected[to] =
-                    saturate16(round_shift(mul_w32(path.states[slot], gain_q16 >> 6), 8));
+                expected[to] = saturate16(round_shift(
+                    mul_w32(way.lpc[MAX_QUARTER - 1 - at], gain_q16 >> 6),
+                    8,
+                ));
             };
             for at in 0..subframe {
                 let here = start + at;
@@ -648,30 +668,33 @@ impl Encoder {
                 }
                 residual_at += 1;
                 let aim = f64::from(pcm[here]) * to_state;
-                let slot = at % DELAY;
+                // A way's newest sample is at `top`, those before it above.
+                let top = MAX_QUARTER - at;
 
                 // Each open way could go on with either of the two pulses
-                // nearest to what it now wants. Their costs are found
-                // first, and only the best few are then made.
-                let mut offers = [Offer::default(); 2 * PATHS];
-                let mut made = 0;
-                for (parent, path) in paths[..live].iter().enumerate() {
+                // nearest to what it now wants, the nearer first. Their
+                // costs are found first, and only the best two are made.
+                let mut costs = [f32::INFINITY; 2 * PATHS];
+                let mut offered = [0i32; 2 * PATHS];
+                // For each open way: its seed drawn on, whether the sign is
+                // flipped, and what its filter gives.
+                let mut drawn = [(0u32, false, 0i32); PATHS];
+                for (parent, &place) in rank[..live].iter().enumerate() {
+                    let way = &ways[place];
                     let mut predicted = (order >> 1) as i32;
-                    for (&state, &coefficient) in path.lpc.iter().zip(a_q12) {
+                    for (&state, &coefficient) in way.lpc[top..top + MAX_ORDER].iter().zip(a_q12) {
                         predicted = mla_w16(predicted, state, i32::from(coefficient));
                     }
                     let from_filter = shift_up_saturating(predicted, 4);
-                    let shaped = dot(&shape, &path.error);
+                    let shaped = dot(&older, &way.error[top + 1..top + 1 + MAX_ORDER])
+                        + shape[0] * way.error[top];
                     let wanted_state = aim as i64 + shaped as i64;
                     let mut wanted = (wanted_state - i64::from(from_filter) - i64::from(from_pitch))
                         .clamp(-(1 << 30), 1 << 30) as i32;
 
                     // The decoder draws the excitation's sign; what is
                     // wanted is turned the same way first.
-                    let seed = path
-                        .seed
-                        .wrapping_mul(196_314_165)
-                        .wrapping_add(907_633_515);
+                    let seed = way.seed.wrapping_mul(196_314_165).wrapping_add(907_633_515);
                     let flipped = (seed as i32) < 0;
                     if flipped {
                         wanted = -wanted;
@@ -682,31 +705,55 @@ impl Encoder {
                     } else {
                         nearest - 1
                     };
-                    for pulse in [nearest, other] {
+                    for (choice, pulse) in [nearest, other].into_iter().enumerate() {
                         if !(-100..=100).contains(&pulse) {
                             continue;
                         }
                         // A pulse must earn its bits: a smaller one costs
                         // fewer.
                         let distance = (wanted - level(pulse)) as f32 * (1.0 / 16_384.0);
-                        offers[made] = Offer {
-                            cost: path.cost + distance * distance + DEAD_ZONE * pulse.abs() as f32,
-                            parent,
-                            pulse,
-                            seed,
-                            flipped,
-                            from_filter,
-                        };
-                        made += 1;
+                        costs[2 * parent + choice] =
+                            way.cost + distance * distance + DEAD_ZONE * pulse.abs() as f32;
+                        offered[2 * parent + choice] = pulse;
                     }
+                    drawn[parent] = (seed, flipped, from_filter);
                 }
-                offers[..made].sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
-                let before = paths;
-                live = made.min(PATHS);
-                for (child, offer) in paths[..live].iter_mut().zip(&offers) {
-                    let parent = &before[offer.parent];
-                    let mut excitation = level(offer.pulse);
-                    if offer.flipped {
+
+                // The best two by selects, with no branch on a cost, which
+                // the processor could not foresee: of two equal, the one
+                // offered first, as a stable sort has it. An offer not
+                // made costs infinitely much; the nearer pulse is always
+                // offered, so the best is one.
+                let (mut best, mut next) = if costs[1] < costs[0] { (1, 0) } else { (0, 1) };
+                for index in 2..2 * PATHS {
+                    let cost = costs[index];
+                    let below_best = cost < costs[best];
+                    let below_next = cost < costs[next];
+                    next = if below_best {
+                        best
+                    } else if below_next {
+                        index
+                    } else {
+                        next
+                    };
+                    best = if below_best { index } else { best };
+                }
+                let two = costs[next] < f32::INFINITY;
+                // The best goes on in its way's place, the next in the
+                // other place, which first takes what is its way's own.
+                // When that is its own place already, the copy changes
+                // nothing; made always, it needs no branch that the
+                // processor would have to guess.
+                let place = rank[best / 2];
+                take(&mut ways, rank[next / 2], place ^ 1, top, at);
+                for (offer, place) in [(best, place), (next, place ^ 1)]
+                    .into_iter()
+                    .take(1 + usize::from(two))
+                {
+                    let (seed, flipped, from_filter) = drawn[offer / 2];
+                    let pulse = offered[offer];
+                    let mut excitation = level(pulse);
+                    if flipped {
                         excitation = -excitation;
                     }
                     // The decoder's own steps.
@@ -715,58 +762,41 @@ impl Encoder {
                     } else {
                         excitation
                     };
-                    let state = driven.saturating_add(offer.from_filter);
-                    child.cost = offer.cost;
-                    child.seed = offer.seed.wrapping_add(offer.pulse as u32);
-                    child.lpc[0] = state;
-                    child.lpc[1..].copy_from_slice(&parent.lpc[..MAX_ORDER - 1]);
-                    child.error[0] = (f64::from(state) / to_state) as f32 - f32::from(pcm[here]);
-                    child.error[1..].copy_from_slice(&parent.error[..MAX_ORDER - 1]);
-                    child.pulses = parent.pulses;
-                    child.driven = parent.driven;
-                    child.states = parent.states;
-                    child.pulses[slot] = offer.pulse as i8;
-                    child.driven[slot] = driven;
-                    child.states[slot] = state;
+                    let state = driven.saturating_add(from_filter);
+                    let way = &mut ways[place];
+                    way.cost = costs[offer];
+                    way.seed = seed.wrapping_add(pulse as u32);
+                    way.lpc[top - 1] = state;
+                    way.error[top - 1] =
+                        (f64::from(state) * from_state) as f32 - f32::from(pcm[here]);
+                    way.pulses[DELAY + at] = pulse as i8;
+                    way.driven[DELAY + at] = driven;
                 }
+                rank = [place, place ^ 1];
+                live = 1 + usize::from(two);
 
                 // The sample `DELAY` back is settled as the best way has
-                // it, and the ways that have it otherwise end.
+                // it, and the way that has it otherwise ends.
                 if at + 1 >= DELAY {
-                    let oldest = (at + 1) % DELAY;
-                    let settled = paths[0].pulses[oldest];
-                    give(&paths[0], oldest, here + 1 - DELAY, &mut residual_q15);
-                    let mut kept = 1;
-                    for index in 1..live {
-                        if paths[index].pulses[oldest] == settled {
-                            paths[kept] = paths[index];
-                            kept += 1;
-                        }
+                    let oldest = at + 1 - DELAY;
+                    let best = &ways[rank[0]];
+                    give(best, oldest, &mut residual_q15);
+                    if live == 2
+                        && ways[rank[1]].pulses[DELAY + oldest] != best.pulses[DELAY + oldest]
+                    {
+                        live = 1;
                     }
-                    live = kept;
                 }
             }
             // A quarter ends with all its samples settled, as the best
             // way has them.
             for back in (1..DELAY.min(subframe)).rev() {
-                let to = start + subframe - back;
-                give(&paths[0], (to - start) % DELAY, to, &mut residual_q15);
+                give(&ways[rank[0]], subframe - back, &mut residual_q15);
             }
             live = 1;
-            paths[0].cost = 0.0;
+            ways[rank[0]].cost = 0.0;
         }
     }
-}
-
-/// A pulse that an open way could go on with, and what it would cost.
-#[derive(Clone, Copy, Default)]
-struct Offer {
-    cost: f32,
-    parent: usize,
-    pulse: i32,
-    seed: u32,
-    flipped: bool,
-    from_filter: i32,
 }
 
 /// What the analysis found of a frame.
@@ -788,34 +818,57 @@ struct Held {
 }
 
 /// One way of choosing the last few pulses: what the decoder's state
-/// would be, and what the choices cost so far.
-#[derive(Clone, Copy)]
-struct Path {
+/// would be, and what the choices cost so far. A sample stays where it was
+/// written, by its place in the quarter. Only the newest of the filter's
+/// outputs and errors and the samples not yet settled are a way's own:
+/// what is settled is the same in every way still open.
+struct Way {
     cost: f32,
     seed: u32,
-    /// The short-term filter's last outputs, newest first.
-    lpc: [i32; MAX_ORDER],
-    /// The output's distance from the input, newest first.
-    error: [f32; MAX_ORDER],
-    /// The samples not yet settled, in a ring: the pulse, the excitation
-    /// with the pitch's part, and the filter's output.
-    pulses: [i8; DELAY],
-    driven: [i32; DELAY],
-    states: [i32; DELAY],
+    /// The short-term filter's outputs and the output's distance from the
+    /// input, written downwards: a quarter's sample `at` goes at
+    /// `MAX_QUARTER - 1 - at`, and the newest `MAX_ORDER` read upwards
+    /// from there, newest first. The quarter starts with those of the
+    /// quarter before at `MAX_QUARTER`.
+    lpc: [i32; MAX_QUARTER + MAX_ORDER],
+    /// One longer, for the older errors read from above the newest; the
+    /// last is weighed by nothing.
+    error: [f32; MAX_QUARTER + MAX_ORDER + 1],
+    /// Each sample's pulse, and its excitation with the pitch's part: the
+    /// quarter's sample `at` at `DELAY + at`, so that the last `DELAY`
+    /// are always a whole window.
+    pulses: [i8; DELAY + MAX_QUARTER],
+    driven: [i32; DELAY + MAX_QUARTER],
 }
 
-impl Default for Path {
-    fn default() -> Self {
+impl Way {
+    fn new() -> Self {
         Self {
             cost: 0.0,
             seed: 0,
-            lpc: [0; MAX_ORDER],
-            error: [0.0; MAX_ORDER],
-            pulses: [0; DELAY],
-            driven: [0; DELAY],
-            states: [0; DELAY],
+            lpc: [0; MAX_QUARTER + MAX_ORDER],
+            error: [0.0; MAX_QUARTER + MAX_ORDER + 1],
+            pulses: [0; DELAY + MAX_QUARTER],
+            driven: [0; DELAY + MAX_QUARTER],
         }
     }
+}
+
+/// Has the way at `to` take what is the way at `from`'s own, before the
+/// quarter's sample `at` goes at `top - 1`: the newest outputs and errors,
+/// and the last `DELAY` samples, which hold those not yet settled. Through
+/// a copy in registers, so that `from` may be `to`.
+fn take(ways: &mut [Way; PATHS], from: usize, to: usize, top: usize, at: usize) {
+    let way = &ways[from];
+    let lpc: [i32; MAX_ORDER] = way.lpc[top..top + MAX_ORDER].try_into().unwrap();
+    let error: [f32; MAX_ORDER] = way.error[top..top + MAX_ORDER].try_into().unwrap();
+    let pulses: [i8; DELAY] = way.pulses[at..at + DELAY].try_into().unwrap();
+    let driven: [i32; DELAY] = way.driven[at..at + DELAY].try_into().unwrap();
+    let way = &mut ways[to];
+    way.lpc[top..top + MAX_ORDER].copy_from_slice(&lpc);
+    way.error[top..top + MAX_ORDER].copy_from_slice(&error);
+    way.pulses[at..at + DELAY].copy_from_slice(&pulses);
+    way.driven[at..at + DELAY].copy_from_slice(&driven);
 }
 
 /// What tells speech from the noise of the line: the power of the lower
@@ -932,14 +985,15 @@ fn predictor(signal: &[f32], order: usize) -> [f64; MAX_ORDER] {
         };
         *to = from * weight;
     }
-    let windowed = &windowed[..n];
+    let mut wide = [0f64; MAX_FRAME + MAX_FRAME / 4];
+    for (to, &from) in wide.iter_mut().zip(&windowed[..n]) {
+        *to = f64::from(from);
+    }
     let mut ac = [0f64; MAX_ORDER + 1];
-    for (lag, value) in ac[..=order].iter_mut().enumerate() {
-        *value = windowed[lag..]
-            .iter()
-            .zip(windowed)
-            .map(|(&a, &b)| f64::from(a) * f64::from(b))
-            .sum();
+    if order == 10 {
+        ac[..11].copy_from_slice(&autocorrelation::<11>(&wide[..n]));
+    } else {
+        ac = autocorrelation::<{ MAX_ORDER + 1 }>(&wide[..n]);
     }
     // A noise floor, and a taper over the lags, keep the filter tame.
     ac[0] = ac[0] * 1.0001 + 1.0;
@@ -972,6 +1026,27 @@ fn predictor(signal: &[f32], order: usize) -> [f64; MAX_ORDER] {
 
 /// The frequencies of a predictor; of a slightly widened one if its roots
 /// are not found, and evenly spread ones if nothing helps.
+/// The autocorrelation of `signal` at lags 0 to `LAGS - 1`, in one pass
+/// over the samples: the sums of all lags go on side by side, and none
+/// waits long on its own last addition. Each lag's products are added in
+/// the order of the samples, starting from -0.0 as `Iterator::sum` does.
+fn autocorrelation<const LAGS: usize>(signal: &[f64]) -> [f64; LAGS] {
+    let mut ac = [-0.0f64; LAGS];
+    let (first, rest) = signal.split_at((LAGS - 1).min(signal.len()));
+    for (at, &newest) in first.iter().enumerate() {
+        for (lag, sum) in ac[..=at].iter_mut().enumerate() {
+            *sum += newest * signal[at - lag];
+        }
+    }
+    for (at, &newest) in rest.iter().enumerate() {
+        let past: &[f64; LAGS] = signal[at..at + LAGS].try_into().unwrap();
+        for (lag, sum) in ac.iter_mut().enumerate() {
+            *sum += newest * past[LAGS - 1 - lag];
+        }
+    }
+    ac
+}
+
 fn nlsf_of(a: &[f64]) -> [i16; MAX_ORDER] {
     let order = a.len();
     let mut widened = [0f64; MAX_ORDER];
@@ -1631,6 +1706,54 @@ mod tests {
             let mut bytes = [0u8; 40];
             assert!(encoder.encode(pcm, &mut bytes) <= 40);
         }
+    }
+
+    /// Every packet the encoder makes, to the bit, in one number: a change
+    /// made for speed alone must leave it as it is. Voice at both rates,
+    /// in packets of 10, 20 and 60 ms, with copies and pauses unsent, and
+    /// noise. A change that means to alter the packets sets it anew.
+    /// The analysis calls the platform's `cos` and `acos`: the number is
+    /// that of the build image, and another maths library may round one
+    /// of them otherwise.
+    #[test]
+    fn a_change_for_speed_leaves_every_packet_as_it_was() {
+        let mut seed = 7u32;
+        let noise: Vec<i16> = (0..16_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as i16 >> 3
+            })
+            .collect();
+        let cases = [
+            (Rate::Hz8000, 12_000, 20, false, voice(8_000, 24_000)),
+            (Rate::Hz16000, 24_000, 20, false, voice(16_000, 48_000)),
+            (Rate::Hz8000, 16_000, 10, false, voice(8_000, 24_000)),
+            (Rate::Hz16000, 20_000, 60, true, voice(16_000, 48_000)),
+            (Rate::Hz16000, 16_000, 20, false, noise),
+        ];
+        // FNV-1a, 64 bits, over each packet's length and bytes.
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |byte: u8| {
+            digest ^= u64::from(byte);
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+        };
+        for (rate, bitrate, milliseconds, extras, signal) in cases {
+            let mut encoder = Encoder::new(rate, bitrate);
+            encoder.send_copies(extras);
+            encoder.leave_pauses_unsent(extras);
+            for pcm in signal.chunks_exact(milliseconds * rate.hertz() / 1000) {
+                let mut bytes = [0u8; 1_275];
+                let used = encoder.encode(pcm, &mut bytes);
+                for byte in (used as u16)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(bytes[..used].iter().copied())
+                {
+                    eat(byte);
+                }
+            }
+        }
+        assert_eq!(digest, 0xad93_57ac_af3d_a26f, "{digest:#018x}");
     }
 
     #[test]

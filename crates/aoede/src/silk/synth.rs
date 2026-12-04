@@ -15,7 +15,7 @@ use super::{Band, MAX_FRAME, MAX_ORDER, MAX_SUBFRAMES};
 /// Taps of the long-term filter.
 const LTP_TAPS: usize = 5;
 /// The longest history the long-term filter looks back on: 20 ms.
-const MAX_HISTORY: usize = MAX_FRAME;
+pub(super) const MAX_HISTORY: usize = MAX_FRAME;
 const MAX_SUBFRAME: usize = MAX_FRAME / MAX_SUBFRAMES;
 
 /// What a frame's indices stand for.
@@ -40,11 +40,6 @@ pub(crate) struct Channel {
     /// The last decoded frame's excitation. Concealment and comfort noise
     /// draw their noise from it.
     pub(super) excitation_q14: [i32; MAX_FRAME],
-    /// Working room of a frame, kept here so that it is not cleared for
-    /// every frame: the whitened past, and the long-term filter's memory
-    /// with the frame's residual behind it.
-    pub(super) whitened: [i16; MAX_HISTORY],
-    pub(super) residual_q15: [i32; MAX_HISTORY + MAX_FRAME],
     pub(super) last_gain_q16: i32,
     pub(super) last_gain_index: i32,
     pub(super) last_nlsf_q15: [i16; MAX_ORDER],
@@ -66,8 +61,6 @@ impl Channel {
             history: [0; MAX_HISTORY + 2 * MAX_SUBFRAME],
             lpc_q14: [0; MAX_ORDER + MAX_FRAME],
             excitation_q14: [0; MAX_FRAME],
-            whitened: [0; MAX_HISTORY],
-            residual_q15: [0; MAX_HISTORY + MAX_FRAME],
             last_gain_q16: 65_536,
             last_gain_index: 10,
             last_nlsf_q15: [0; MAX_ORDER],
@@ -221,6 +214,11 @@ impl Channel {
         // frame's residual as it is made.
         let mut residual_at = memory;
         let mut residual = [0i32; MAX_SUBFRAME];
+        // Working room of the frame, on the stack and not in the state: it
+        // stays in the nearest cache from one call to the next, whichever
+        // call the frame belongs to.
+        let mut whitened = [0i16; MAX_HISTORY];
+        let mut residual_q15 = [0i32; MAX_HISTORY + MAX_FRAME];
 
         for k in 0..subframes {
             // The first half of an unvoiced frame after the loss of voiced
@@ -264,7 +262,7 @@ impl Channel {
                             .copy_from_slice(&out[..2 * subframe]);
                     }
                     whiten(
-                        &mut self.whitened[from..memory],
+                        &mut whitened[from..memory],
                         &self.history[from + start..memory + start],
                         a_q12,
                     );
@@ -273,19 +271,19 @@ impl Channel {
                         // have been lost.
                         inverse_gain_q31 = mul_w16(inverse_gain_q31, control.ltp_scale_q14) << 2;
                     }
-                    for (scaled, &sample) in self.residual_q15[residual_at - reach..residual_at]
+                    for (scaled, &sample) in residual_q15[residual_at - reach..residual_at]
                         .iter_mut()
-                        .zip(&self.whitened[memory - reach..memory])
+                        .zip(&whitened[memory - reach..memory])
                     {
                         *scaled = mul_w16(inverse_gain_q31, i32::from(sample));
                     }
                 } else if rescale_q16 != 1 << 16 {
-                    for scaled in &mut self.residual_q15[residual_at - reach..residual_at] {
+                    for scaled in &mut residual_q15[residual_at - reach..residual_at] {
                         *scaled = mul_w32(rescale_q16, *scaled);
                     }
                 }
                 long_term(
-                    &mut self.residual_q15[residual_at - reach..residual_at + subframe],
+                    &mut residual_q15[residual_at - reach..residual_at + subframe],
                     &mut residual[..subframe],
                     excitation,
                     &control.ltp_q14[k],

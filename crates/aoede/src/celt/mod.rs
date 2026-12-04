@@ -110,6 +110,24 @@ pub enum CeltError {
     OutputTooSmall,
 }
 
+/// Every `downsample`-th sample is given out at `hertz`.
+fn downsample(hertz: usize) -> usize {
+    (48_000 / hertz.max(1)).clamp(1, 6)
+}
+
+/// Whether bands from `start` up lie wholly above what an output that
+/// keeps every `downsample`-th sample can hold.
+fn above_output(downsample: usize, start: usize) -> bool {
+    let kept = SHORT / downsample;
+    downsample > 1 && tables::BANDS[start.min(BANDS)] as usize >= kept
+}
+
+/// `unheard` of a decoder at `hertz` that is new or just reset, without
+/// making one: for a decoder that is made only when a frame needs it.
+pub fn unheard_when_new(hertz: usize, start: usize) -> bool {
+    above_output(downsample(hertz), start)
+}
+
 impl Decoder {
     /// A decoder that gives one channel out at `hertz`: 8, 12, 16, 24 or
     /// 48 kHz. Of two coded channels it gives the mean.
@@ -125,7 +143,7 @@ impl Decoder {
 
     fn with(hertz: usize, outputs: usize) -> Self {
         let mut decoder = Self {
-            downsample: (48_000 / hertz.max(1)).clamp(1, 6),
+            downsample: downsample(hertz),
             outputs,
             coded: 1,
             memory: [[0.0; HISTORY + OVERLAP]; 2],
@@ -192,8 +210,7 @@ impl Decoder {
     /// nothing to this decoder's output: its bands lie above what the
     /// output rate keeps, and nothing is left over from earlier frames.
     pub fn unheard(&self, start: usize) -> bool {
-        let kept = SHORT / self.downsample;
-        self.quiet && self.downsample > 1 && tables::BANDS[start.min(BANDS)] as usize >= kept
+        self.quiet && above_output(self.downsample, start)
     }
 
     /// The range decoder's state after the last frame.
@@ -778,5 +795,28 @@ fn comb_filter(
             + g1[0] * memory[new]
             + g1[1] * (memory[new + 1] + memory[new - 1])
             + g1[2] * (memory[new + 2] + memory[new - 2]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decoder made only when a frame needs it must be judged as the
+    /// new decoder it would be.
+    #[test]
+    fn unheard_when_new_is_a_new_decoders_answer() {
+        for hertz in [8_000, 12_000, 16_000, 24_000, 48_000] {
+            for outputs in [1, 2] {
+                let decoder = Decoder::with(hertz, outputs);
+                for start in 0..=BANDS {
+                    assert_eq!(
+                        unheard_when_new(hertz, start),
+                        decoder.unheard(start),
+                        "{hertz} Hz, {outputs} out, from band {start}"
+                    );
+                }
+            }
+        }
     }
 }

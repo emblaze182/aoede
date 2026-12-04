@@ -17,6 +17,15 @@
 //! A decoder of one channel gives frames that code two as one: SILK's
 //! mid channel, the mean of CELT's two. A decoder of two channels gives
 //! left and right in turn, and one coded channel as both.
+//!
+//! **What a decoder keeps** from one packet to the next is under 6 KB, so
+//! that a server holding many calls keeps them in its caches. What only
+//! some streams need is made by the first frame that needs it, on the
+//! heap, once: CELT's state, 18 KB, by the first CELT frame or hybrid
+//! frame whose upper part is heard; in a decoder of two channels the
+//! side's SILK state, 5 KB, by the first frame that codes two. Speech in
+//! SILK alone never allocates in `decode`. Room for one packet's samples
+//! in floating point is allocated with the decoder.
 
 use crate::celt;
 use crate::packet::{self, Bandwidth, Mode, Toc};
@@ -41,13 +50,14 @@ pub struct Decoder {
     /// Channels given out, one or two.
     outputs: usize,
     silk: silk::Decoder,
-    celt: celt::Decoder,
+    /// Made when the first frame comes that needs it: speech in SILK
+    /// alone never does, and a server holding many calls keeps only what
+    /// they use.
+    celt: Option<Box<celt::Decoder>>,
     /// The mode of the last frame, and whether it ended with an extra
     /// CELT frame towards CELT.
     last_mode: Option<Mode>,
     last_redundancy: bool,
-    /// One past the last band CELT codes, from the last frame's bandwidth.
-    end_band: usize,
     /// How hard the last packet's end was bent back from full scale, in
     /// each channel.
     soft_clip: [f32; 2],
@@ -89,29 +99,42 @@ impl Decoder {
     }
 
     fn with(output: silk::Output, outputs: usize) -> Self {
-        let (silk, celt) = if outputs == 2 {
-            (
-                silk::Decoder::two_channels(output),
-                celt::Decoder::two_channels(output.hertz()),
-            )
+        let silk = if outputs == 2 {
+            silk::Decoder::two_channels(output)
         } else {
-            (
-                silk::Decoder::new(output),
-                celt::Decoder::new(output.hertz()),
-            )
+            silk::Decoder::new(output)
         };
         Self {
             output,
             outputs,
             silk,
-            celt,
+            celt: None,
             last_mode: None,
             last_redundancy: false,
-            end_band: 21,
             soft_clip: [0.0; 2],
             skip_unheard: false,
             scratch: vec![0.0; outputs * output.hertz() * MAX_PACKET_MS / 1000],
             final_range: 0,
+        }
+    }
+
+    /// The CELT decoder, made now if no frame needed it before. Until
+    /// then it is as new, so it is made new.
+    fn celt(&mut self) -> &mut celt::Decoder {
+        let (hertz, outputs) = (self.output.hertz(), self.outputs);
+        self.celt.get_or_insert_with(|| {
+            Box::new(if outputs == 2 {
+                celt::Decoder::two_channels(hertz)
+            } else {
+                celt::Decoder::new(hertz)
+            })
+        })
+    }
+
+    /// Starts CELT afresh. One not made yet is fresh already.
+    fn reset_celt(&mut self) {
+        if let Some(celt) = &mut self.celt {
+            celt.reset();
         }
     }
 
@@ -244,7 +267,7 @@ impl Decoder {
         // CELT starts afresh where the mode changes, as for a packet that
         // came.
         if toc.mode == Mode::Hybrid && self.last_mode != Some(Mode::Hybrid) {
-            self.celt.reset();
+            self.reset_celt();
         }
         // The part above 8 kHz has no copy and is concealed.
         let above = toc.mode == Mode::Hybrid && !self.celt_unheard();
@@ -257,7 +280,7 @@ impl Decoder {
             if above {
                 let mut high = [0f32; 2 * MAX_FRAME];
                 let samples = (each / self.tick() * 120).min(celt::MAX_FRAME);
-                self.celt.conceal(samples, celt::HYBRID_START, &mut high);
+                self.celt().conceal(samples, celt::HYBRID_START, &mut high);
                 for (value, &sample) in pcm.iter_mut().zip(&high) {
                     *value += sample;
                 }
@@ -274,7 +297,11 @@ impl Decoder {
 
     /// Whether CELT's part of a hybrid frame can be left out now.
     fn celt_unheard(&self) -> bool {
-        self.skip_unheard && self.celt.unheard(celt::HYBRID_START)
+        self.skip_unheard
+            && match &self.celt {
+                Some(celt) => celt.unheard(celt::HYBRID_START),
+                None => celt::unheard_when_new(self.output.hertz(), celt::HYBRID_START),
+            }
     }
 
     /// The range decoder's state after the last frame, which an encoder
@@ -350,7 +377,7 @@ impl Decoder {
                 } else {
                     0
                 };
-                self.celt.conceal(samples, start, &mut above);
+                self.celt().conceal(samples, start, &mut above);
                 for (value, &sample) in piece.iter_mut().zip(&above) {
                     *value += sample;
                 }
@@ -459,7 +486,8 @@ impl Decoder {
         if transition && mode != Mode::Celt {
             self.lost(&mut carried[..carried_size]);
         }
-        self.end_band = match toc.bandwidth {
+        // One past the last band CELT codes.
+        let end_band = match toc.bandwidth {
             Bandwidth::Narrow => 13,
             Bandwidth::Medium | Bandwidth::Wide => 17,
             Bandwidth::SuperWide => 19,
@@ -471,15 +499,16 @@ impl Decoder {
         let mut extra_range = 0;
         if redundancy && celt_to_silk {
             let mut extra_decoder = RangeDecoder::new(extra);
-            let _ = self.celt.decode(
+            let celt = self.celt();
+            let _ = celt.decode(
                 &mut extra_decoder,
                 240,
                 0,
-                self.end_band,
+                end_band,
                 toc.stereo,
                 &mut extra_pcm,
             );
-            extra_range = self.celt.final_range();
+            extra_range = celt.final_range();
         }
 
         // The CELT part.
@@ -488,18 +517,18 @@ impl Decoder {
             && self.last_mode != Some(mode)
             && !self.last_redundancy
         {
-            self.celt.reset();
+            self.reset_celt();
         }
         if hybrid && self.celt_unheard() {
             // Nothing of it would be heard.
         } else if mode != Mode::Silk {
             let start = if hybrid { celt::HYBRID_START } else { 0 };
-            self.celt
+            self.celt()
                 .decode(
                     &mut range,
                     usize::from(toc.frame_samples),
                     start,
-                    self.end_band,
+                    end_band,
                     toc.stereo,
                     pcm,
                 )
@@ -512,8 +541,8 @@ impl Decoder {
             // frame of silence.
             let mut silence = RangeDecoder::new(&[0xFF, 0xFF]);
             let _ = self
-                .celt
-                .decode(&mut silence, 120, 0, self.end_band, toc.stereo, pcm);
+                .celt()
+                .decode(&mut silence, 120, 0, end_band, toc.stereo, pcm);
         }
         if mode != Mode::Celt {
             for (value, &speech) in pcm.iter_mut().zip(out.iter()) {
@@ -523,17 +552,18 @@ impl Decoder {
 
         // The extra frame when it leads from this frame into CELT.
         if redundancy && !celt_to_silk {
-            self.celt.reset();
+            self.reset_celt();
             let mut extra_decoder = RangeDecoder::new(extra);
-            let _ = self.celt.decode(
+            let celt = self.celt();
+            let _ = celt.decode(
                 &mut extra_decoder,
                 240,
                 0,
-                self.end_band,
+                end_band,
                 toc.stereo,
                 &mut extra_pcm,
             );
-            extra_range = self.celt.final_range();
+            extra_range = celt.final_range();
             if size >= tick {
                 let (_, tail) = pcm.split_at_mut(size - tick);
                 let from: [f32; MAX_FRAME / 4] =

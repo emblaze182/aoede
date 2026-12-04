@@ -140,8 +140,12 @@ pub enum SilkError {
 
 /// A SILK decoder that gives out one channel, or two.
 pub struct Decoder {
-    /// The one channel, or mid; and side.
-    channels: [synth::Channel; 2],
+    /// The one channel, or mid.
+    first: synth::Channel,
+    /// The side, for a decoder that gives out two channels, made on the
+    /// first frame that codes two. A decoder of one channel gives out the
+    /// mid alone, so it reads the side's data but does not decode it.
+    second: Option<Box<synth::Channel>>,
     carry: [Carry; 2],
     rate: Option<Rate>,
     output: Output,
@@ -180,7 +184,8 @@ impl Decoder {
     fn with(output: Output, outputs: usize) -> Self {
         let khz = output.hertz() / 1000;
         Self {
-            channels: [synth::Channel::new(), synth::Channel::new()],
+            first: synth::Channel::new(),
+            second: None,
             carry: [Carry::default(); 2],
             rate: None,
             output,
@@ -193,6 +198,15 @@ impl Decoder {
             stereo: false,
             only_mid: false,
             weights_q13: [0; 2],
+        }
+    }
+
+    /// The state of coded channel 0 or 1; none for a side not decoded.
+    fn channel(&mut self, which: usize) -> Option<&mut synth::Channel> {
+        if which == 0 {
+            Some(&mut self.first)
+        } else {
+            self.second.as_deref_mut()
         }
     }
 
@@ -257,8 +271,13 @@ impl Decoder {
         // A second channel that was not there before starts afresh.
         let was_stereo = self.stereo;
         if stereo && !was_stereo {
-            self.channels[1] = synth::Channel::new();
             self.carry[1] = Carry::default();
+            if self.outputs == 2 {
+                match &mut self.second {
+                    Some(side) => **side = synth::Channel::new(),
+                    None => self.second = Some(Box::new(synth::Channel::new())),
+                }
+            }
         }
         // The first frame of one channel after two, at the same rate: the
         // right's resampler takes the mid once more, so that the right
@@ -267,8 +286,9 @@ impl Decoder {
         self.stereo = stereo;
         if self.rate != Some(rate) {
             self.rate = Some(rate);
-            for channel in &mut self.channels {
-                channel.restart();
+            self.first.restart();
+            if let Some(side) = &mut self.second {
+                side.restart();
             }
             self.resampler = Resampler::new(band.khz, out_khz);
             self.right = Resampler::new(band.khz, out_khz);
@@ -326,7 +346,9 @@ impl Decoder {
             // out before it and has no copy now.
             let has_side = stereo && (!self.only_mid || copies[1][at]);
             if recover && stereo && !only_mid && self.only_mid {
-                self.channels[1].restart();
+                if let Some(side) = &mut self.second {
+                    side.restart();
+                }
             }
             for channel in 0..coded {
                 let target = if channel == 0 {
@@ -336,10 +358,11 @@ impl Decoder {
                 };
                 if !copies[channel][at] {
                     if recover {
-                        if channel == 0 || has_side {
-                            self.channels[channel].lost(band, subframes, target);
-                        } else {
-                            target.fill(0);
+                        match self.channel(channel) {
+                            Some(state) if channel == 0 || has_side => {
+                                state.lost(band, subframes, target);
+                            }
+                            _ => target.fill(0),
                         }
                     }
                     continue;
@@ -359,10 +382,11 @@ impl Decoder {
                 );
                 read_pulses(range, &mut pulses, indices.signal, indices.offset, length);
                 if recover {
-                    let state = &mut self.channels[channel];
-                    let mut control = state.control(band, subframes, &mut indices, coding);
-                    state.synthesize(band, subframes, &indices, &mut control, &pulses, target);
-                    state.decoded(band, subframes, &indices, &control, target);
+                    if let Some(state) = self.channel(channel) {
+                        let mut control = state.control(band, subframes, &mut indices, coding);
+                        state.synthesize(band, subframes, &indices, &mut control, &pulses, target);
+                        state.decoded(band, subframes, &indices, &control, target);
+                    }
                 }
             }
             if recover {
@@ -396,7 +420,9 @@ impl Decoder {
                 }
                 // A side that comes back has no past to predict from.
                 if !only_mid && self.only_mid {
-                    self.channels[1].restart();
+                    if let Some(side) = &mut self.second {
+                        side.restart();
+                    }
                 }
             }
             for channel in 0..coded {
@@ -419,15 +445,16 @@ impl Decoder {
                     &mut self.carry[channel],
                 );
                 read_pulses(range, &mut pulses, indices.signal, indices.offset, length);
-                let state = &mut self.channels[channel];
                 let target = if channel == 0 {
                     &mut mid[2..length + 2]
                 } else {
                     &mut side[2..length + 2]
                 };
-                let mut control = state.control(band, subframes, &mut indices, coding);
-                state.synthesize(band, subframes, &indices, &mut control, &pulses, target);
-                state.decoded(band, subframes, &indices, &control, target);
+                if let Some(state) = self.channel(channel) {
+                    let mut control = state.control(band, subframes, &mut indices, coding);
+                    state.synthesize(band, subframes, &indices, &mut control, &pulses, target);
+                    state.decoded(band, subframes, &indices, &control, target);
+                }
             }
             if only_mid {
                 side[2..length + 2].fill(0);
@@ -565,13 +592,15 @@ impl Decoder {
             let subframes = if left >= 20 { 4 } else { 2 };
             left -= 5 * subframes;
             let length = subframes * 5 * band.khz;
-            self.channels[0].lost(band, subframes, &mut mid[2..length + 2]);
-            // The side is carried on too, so that it is in step when
-            // frames come again; a side that was left out stays silent.
-            if self.stereo && !self.only_mid {
-                self.channels[1].lost(band, subframes, &mut side[2..length + 2]);
-            } else {
-                side[2..length + 2].fill(0);
+            self.first.lost(band, subframes, &mut mid[2..length + 2]);
+            // A side being decoded is carried on too, so that it is in
+            // step when frames come again; a side that was left out stays
+            // silent.
+            match self.second.as_deref_mut() {
+                Some(state) if self.stereo && !self.only_mid => {
+                    state.lost(band, subframes, &mut side[2..length + 2]);
+                }
+                _ => side[2..length + 2].fill(0),
             }
             let weights = self.weights_q13;
             written += self.give(

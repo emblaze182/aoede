@@ -18,7 +18,7 @@
 use super::frame::{Indices, VOICED};
 use super::math::{inverse_q, mla_w16, mul_w16, mul_w32, round_shift, saturate16};
 use super::nlsf::{coefficients, inverse_gain_q30, widen16};
-use super::synth::{short_term, whiten, Channel, Control};
+use super::synth::{short_term, whiten, Channel, Control, MAX_HISTORY};
 use super::{Band, MAX_FRAME, MAX_ORDER, MAX_SUBFRAMES};
 
 const LTP_TAPS: usize = 5;
@@ -263,16 +263,17 @@ impl Channel {
         let mut seed = state.seed;
         let mut lag = (round_shift(state.lag_q8, 8).max(3) as usize).min(memory - order - 3);
         let from = memory - lag - order - LTP_TAPS / 2;
+        let mut whitened = [0i16; MAX_HISTORY];
+        let mut residual = [0i32; MAX_HISTORY + MAX_FRAME];
         whiten(
-            &mut self.whitened[from..memory],
+            &mut whitened[from..memory],
             &self.history[from..memory],
             &a_q12[..order],
         );
         let inverse_gain_q30 = inverse_q(state.gains_q16[1], 46).min(i32::MAX >> 1);
-        let residual = &mut self.residual_q15;
         for (value, &sample) in residual[from + order..memory]
             .iter_mut()
-            .zip(&self.whitened[from + order..memory])
+            .zip(&whitened[from + order..memory])
         {
             *value = mul_w16(inverse_gain_q30, i32::from(sample));
         }

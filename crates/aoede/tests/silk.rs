@@ -332,3 +332,14 @@ fn a_pause_that_is_not_sent_gives_comfort_noise() {
         assert_eq!(replay(fixture), 500);
     }
 }
+
+/// A server holds a decoder for every call, and each packet finds the
+/// decoder's state cold in memory: what it keeps between packets is
+/// what it costs. A decoder of one channel keeps no more than speech
+/// needs, 6 KB; what only CELT or two channels need is made when they
+/// come.
+#[test]
+fn a_decoder_of_one_channel_keeps_6_kb_between_packets() {
+    let bytes = core::mem::size_of::<Decoder>();
+    assert!(bytes <= 6 * 1024, "{bytes} bytes");
+}

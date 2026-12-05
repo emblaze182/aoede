@@ -4,7 +4,7 @@ An Opus codec written from scratch in Rust (RFC 6716, updated by RFC 8251), opti
 
 The name is that of the muse of voice and song.
 
-> **Status: work in progress, nowhere near a release.** The encoder covers speech only, interfaces change without notice, and nothing here has run in production. It is published to be read, tried and measured.
+> **Status: 0.1.0, an early version.** The decoder is the whole of Opus and passes all conformance tests; the encoder is for speech at 8 and 16 kHz. The interface may still change from one 0.x version to the next, and nothing here has run in production yet.
 
 ## Results
 

@@ -49,7 +49,7 @@ Read the last column with care. It measures how close the decoded waveform is to
 
 - **Decoder:** the whole of Opus: SILK, CELT and hybrid frames, one or two channels, output at 8 to 48 kHz, concealment of lost packets, comfort noise in pauses, and the low-rate copy of a lost packet.
 - **Encoder:** speech in SILK from 8 and 16 kHz, in packets of 10, 20, 40 and 60 ms. On request it leaves pauses unsent and adds low-rate copies against packet loss.
-- **Not built yet:** encoding in CELT and in hybrid frames.
+- **Not built:** encoding in CELT and in hybrid frames; the encoder is for speech at 8 and 16 kHz.
 
 Nothing is published on crates.io yet.
 

@@ -1,5 +1,6 @@
 //! The Opus encoder: speech of one channel at 8 or 16 kHz, in packets of
-//! 10, 20, 40 or 60 ms, each one SILK frame of the packet's length.
+//! 10 to 120 ms. A packet of up to 60 ms holds one Opus frame, which is one
+//! SILK frame of 10 or 20 ms, or two or three of 20 ms.
 
 use crate::silk::{self, Rate};
 
@@ -30,7 +31,7 @@ const LOSS_FOR_COPIES: u8 = 8;
 const LOSS_FOR_NONE: u8 = 3;
 
 impl Encoder {
-    /// An encoder of speech at `rate`, 8 or 16 kHz, making about `bitrate`
+    /// An encoder of speech at `rate`, meant for 8 or 16 kHz, making about `bitrate`
     /// bits a second.
     pub fn new(rate: Rate, bitrate: u32) -> Self {
         let configuration = match rate {
@@ -80,7 +81,8 @@ impl Encoder {
 
     /// Encodes `pcm`, 10, 20, 40 or 60 ms of it, into `out`, of at least
     /// two bytes and best 1,276, and returns the packet's length; 0 for
-    /// a `pcm` of another length.
+    /// a `pcm` of another length. A packet of one byte says that nothing
+    /// is sent for this time: a pause, or `out` was too small.
     pub fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> usize {
         let Some((toc, frame)) = out.split_first_mut() else {
             return 0;
@@ -134,6 +136,9 @@ impl Encoder {
                 return Err(EncodeError::OutputTooSmall);
             }
             let length = self.encode(pcm, out);
+            if self.silk.refused {
+                return Err(EncodeError::OutputTooSmall);
+            }
             return Ok(if length <= 1 { 0 } else { length });
         }
         // The frames first, behind room for the longest head: the first
@@ -153,6 +158,9 @@ impl Encoder {
                 return Err(EncodeError::OutputTooSmall);
             }
             let made = self.encode(pcm, &mut out[at - 1..end]);
+            if self.silk.refused {
+                return Err(EncodeError::OutputTooSmall);
+            }
             toc = out[at - 1];
             *length = made.saturating_sub(1);
             at += *length;

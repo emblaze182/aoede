@@ -7,29 +7,36 @@
 //! and 5.
 
 use super::tables as t;
+use crate::num::{half, mul, mul2, mul2_sub, sound2, weight, Exponent, Sound, Wave, Weight, ZERO};
 
 /// The largest transform: 960 coefficients.
 pub(crate) const MAX_N2: usize = 960;
 const MAX_POINTS: usize = MAX_N2 / 2;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Complex {
-    re: f32,
-    im: f32,
+    re: Wave,
+    im: Wave,
+}
+
+/// A root of unity.
+struct Turn {
+    re: Weight,
+    im: Weight,
 }
 
 impl Complex {
-    fn times(self, other: Complex) -> Complex {
+    fn times(self, by: Turn) -> Complex {
         Complex {
-            re: self.re * other.re - self.im * other.im,
-            im: self.re * other.im + self.im * other.re,
+            re: mul2_sub(self.re, by.re, self.im, by.im),
+            im: mul2(self.re, by.im, self.im, by.re),
         }
     }
 }
 
 /// The `at`-th of 480 roots of unity, turning backwards.
-fn root(at: usize) -> Complex {
-    Complex {
+fn root(at: usize) -> Turn {
+    Turn {
         re: t::FFT_TWIDDLES[2 * at],
         im: t::FFT_TWIDDLES[2 * at + 1],
     }
@@ -155,7 +162,7 @@ fn transform(points: &mut [Complex]) {
                     }
                 }
                 3 => {
-                    const HALF_ROOT_3: f32 = 0.866_025_4;
+                    const HALF_ROOT_3: Weight = weight(0.866_025_4);
                     let (first, rest) = group.split_at_mut(m);
                     let (second, third) = rest.split_at_mut(m);
                     let parts = first.iter_mut().zip(second).zip(third);
@@ -165,27 +172,27 @@ fn transform(points: &mut [Complex]) {
                         let c = p2.times(root(2 * at * stride));
                         let (sum, dif) = (add(b, c), sub(b, c));
                         let base = Complex {
-                            re: a.re - 0.5 * sum.re,
-                            im: a.im - 0.5 * sum.im,
+                            re: a.re - half(sum.re),
+                            im: a.im - half(sum.im),
                         };
                         *p0 = add(a, sum);
                         *p1 = Complex {
-                            re: base.re + HALF_ROOT_3 * dif.im,
-                            im: base.im - HALF_ROOT_3 * dif.re,
+                            re: base.re + mul(dif.im, HALF_ROOT_3),
+                            im: base.im - mul(dif.re, HALF_ROOT_3),
                         };
                         *p2 = Complex {
-                            re: base.re - HALF_ROOT_3 * dif.im,
-                            im: base.im + HALF_ROOT_3 * dif.re,
+                            re: base.re - mul(dif.im, HALF_ROOT_3),
+                            im: base.im + mul(dif.re, HALF_ROOT_3),
                         };
                     }
                 }
                 _ => {
                     // Five: the cosines and sines of a fifth and of two
                     // fifths of a turn.
-                    const C1: f32 = 0.309_017;
-                    const C2: f32 = -0.809_017;
-                    const S1: f32 = 0.951_056_5;
-                    const S2: f32 = 0.587_785_25;
+                    const C1: Weight = weight(0.309_017);
+                    const C2: Weight = weight(-0.809_017);
+                    const S1: Weight = weight(0.951_056_5);
+                    const S2: Weight = weight(0.587_785_25);
                     let (first, rest) = group.split_at_mut(m);
                     let (second, rest) = rest.split_at_mut(m);
                     let (third, rest) = rest.split_at_mut(m);
@@ -200,20 +207,20 @@ fn transform(points: &mut [Complex]) {
                         let (s23, d23) = (add(t2, t3), sub(t2, t3));
                         first[at] = add(a, add(s14, s23));
                         let near = Complex {
-                            re: a.re + C1 * s14.re + C2 * s23.re,
-                            im: a.im + C1 * s14.im + C2 * s23.im,
+                            re: a.re + mul(s14.re, C1) + mul(s23.re, C2),
+                            im: a.im + mul(s14.im, C1) + mul(s23.im, C2),
                         };
                         let near_turn = Complex {
-                            re: S1 * d14.re + S2 * d23.re,
-                            im: S1 * d14.im + S2 * d23.im,
+                            re: mul(d14.re, S1) + mul(d23.re, S2),
+                            im: mul(d14.im, S1) + mul(d23.im, S2),
                         };
                         let far = Complex {
-                            re: a.re + C2 * s14.re + C1 * s23.re,
-                            im: a.im + C2 * s14.im + C1 * s23.im,
+                            re: a.re + mul(s14.re, C2) + mul(s23.re, C1),
+                            im: a.im + mul(s14.im, C2) + mul(s23.im, C1),
                         };
                         let far_turn = Complex {
-                            re: S2 * d14.re - S1 * d23.re,
-                            im: S2 * d14.im - S1 * d23.im,
+                            re: mul(d14.re, S2) - mul(d23.re, S1),
+                            im: mul(d14.im, S2) - mul(d23.im, S1),
                         };
                         // Minus and plus a quarter turn of the turned part.
                         second[at] = Complex {
@@ -241,10 +248,17 @@ fn transform(points: &mut [Complex]) {
 }
 
 /// The inverse transform of one block. `spectrum` holds the block's
-/// coefficients `stride` apart; `out` gets the block's samples, lapped
-/// onto what the block before left in its first 120 places. `shift` is 0
-/// for 960 coefficients, up to 3 for 120.
-pub(crate) fn inverse(spectrum: &[f32], stride: usize, out: &mut [f32], shift: usize) {
+/// coefficients `stride` apart, `exponent` says where their point lies;
+/// `out` gets the block's samples, lapped onto what the block before left
+/// in its first 120 places. `shift` is 0 for 960 coefficients, up to 3 for
+/// 120.
+pub(crate) fn inverse(
+    spectrum: &[Wave],
+    stride: usize,
+    out: &mut [Sound],
+    shift: usize,
+    exponent: Exponent,
+) {
     const OVERLAP: usize = 120;
     let n2 = MAX_N2 >> shift;
     let n4 = n2 / 2;
@@ -253,14 +267,14 @@ pub(crate) fn inverse(spectrum: &[f32], stride: usize, out: &mut [f32], shift: u
 
     // Coefficients from both ends pair up into the points of the Fourier
     // transform, each turned a little.
-    let mut moved = [Complex::default(); MAX_POINTS];
+    let mut moved = [Complex { re: ZERO, im: ZERO }; MAX_POINTS];
     let moved = &mut moved[..n4];
     for (at, &place) in places(n4).iter().enumerate() {
         let low = spectrum[2 * at * stride];
         let high = spectrum[(n2 - 1 - 2 * at) * stride];
         moved[usize::from(place)] = Complex {
-            re: low * trig[at] - high * trig[n4 + at],
-            im: high * trig[at] + low * trig[n4 + at],
+            re: mul2_sub(low, trig[at], high, trig[n4 + at]),
+            im: mul2(high, trig[at], low, trig[n4 + at]),
         };
     }
     transform(moved);
@@ -272,11 +286,11 @@ pub(crate) fn inverse(spectrum: &[f32], stride: usize, out: &mut [f32], shift: u
         let front = moved[at];
         let back = moved[n4 - 1 - at];
         let (t0, t1) = (trig[at], trig[n4 + at]);
-        body[2 * at] = front.im * t0 + front.re * t1;
-        body[n2 - 1 - 2 * at] = front.im * t1 - front.re * t0;
+        body[2 * at] = sound2(front.im, t0, front.re, t1, exponent);
+        body[n2 - 1 - 2 * at] = sound2(front.im, t1, -front.re, t0, exponent);
         let (t0, t1) = (trig[n4 - at - 1], trig[n2 - at - 1]);
-        body[n2 - 2 - 2 * at] = back.im * t0 + back.re * t1;
-        body[2 * at + 1] = back.im * t1 - back.re * t0;
+        body[n2 - 2 - 2 * at] = sound2(back.im, t0, back.re, t1, exponent);
+        body[2 * at + 1] = sound2(back.im, t1, -back.re, t0, exponent);
     }
 
     // The lap: the end of the block before and the start of this one,
@@ -285,8 +299,8 @@ pub(crate) fn inverse(spectrum: &[f32], stride: usize, out: &mut [f32], shift: u
         let new = out[OVERLAP - 1 - at];
         let old = out[at];
         let (rising, falling) = (t::WINDOW[at], t::WINDOW[OVERLAP - 1 - at]);
-        out[at] = falling * old - rising * new;
-        out[OVERLAP - 1 - at] = rising * old + falling * new;
+        out[at] = mul2_sub(old, falling, new, rising);
+        out[OVERLAP - 1 - at] = mul2(old, rising, new, falling);
     }
 }
 
@@ -297,14 +311,18 @@ mod tests {
     /// The transform against the sum it stands for, at every size.
     #[test]
     fn the_fourier_transform_is_the_sum_it_stands_for() {
+        // Values up to 2^20: small enough that no sum of 480 overflows
+        // whole numbers.
+        const SIZE: f64 = 1_048_576.0;
+        let wave = |x: f64| (x * SIZE) as Wave;
         for n in [60usize, 120, 240, 480] {
             let input: Vec<Complex> = (0..n)
                 .map(|at| Complex {
-                    re: ((at * 37 % 101) as f32 - 50.0) / 50.0,
-                    im: ((at * 53 % 89) as f32 - 44.0) / 44.0,
+                    re: wave(((at * 37 % 101) as f64 - 50.0) / 50.0),
+                    im: wave(((at * 53 % 89) as f64 - 44.0) / 44.0),
                 })
                 .collect();
-            let mut out = vec![Complex::default(); n];
+            let mut out = vec![Complex { re: ZERO, im: ZERO }; n];
             for (value, &place) in input.iter().zip(places(n)) {
                 out[usize::from(place)] = *value;
             }
@@ -313,17 +331,13 @@ mod tests {
                 let (mut re, mut im) = (0f64, 0f64);
                 for (at, value) in input.iter().enumerate() {
                     let angle = -2.0 * std::f64::consts::PI * (at * k % n) as f64 / n as f64;
-                    re += f64::from(value.re) * angle.cos() - f64::from(value.im) * angle.sin();
-                    im += f64::from(value.re) * angle.sin() + f64::from(value.im) * angle.cos();
+                    let (x, y) = (value.re as f64, value.im as f64);
+                    re += x * angle.cos() - y * angle.sin();
+                    im += x * angle.sin() + y * angle.cos();
                 }
-                assert!(
-                    (re - f64::from(out[k].re)).abs() < 2e-3,
-                    "size {n}, bin {k}"
-                );
-                assert!(
-                    (im - f64::from(out[k].im)).abs() < 2e-3,
-                    "size {n}, bin {k}"
-                );
+                let (x, y) = (out[k].re as f64, out[k].im as f64);
+                assert!((re - x).abs() < 2e-3 * SIZE, "size {n}, bin {k}");
+                assert!((im - y).abs() < 2e-3 * SIZE, "size {n}, bin {k}");
             }
         }
     }

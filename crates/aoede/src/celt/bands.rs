@@ -11,12 +11,18 @@
 //!
 //! How the bits go is fixed by the format in integers, so the range
 //! decoder ends each frame exactly as the encoder's did. The vectors
-//! themselves are floating point.
+//! themselves are in the arithmetic of `num`.
 
 use super::pvq;
 use super::rate::BITRES;
 use super::tables as t;
 use super::BANDS;
+use crate::num::{
+    energy, energy_times, exp2, half, loudness, mul, mul2, mul2_sub, noise, over_root, power,
+    power_of, power_times, product, root, scale, scale_pulse, spread_turn, square, to_length,
+    weight, weight_q15, whole_power, Energy, Exponent, Power, Shape, Weight, DITHER, ONE, UNIT,
+    ZERO,
+};
 use crate::range::RangeDecoder;
 
 /// How much a band's pulses are spread over its samples.
@@ -56,17 +62,6 @@ fn bitexact_log2tan(sine: i32, cosine: i32) -> i32 {
     let sine = sine << (15 - log_sine);
     (log_sine - log_cosine) * (1 << 11) + frac_mul16(sine, frac_mul16(sine, -2597) + 7932)
         - frac_mul16(cosine, frac_mul16(cosine, -2597) + 7932)
-}
-
-fn isqrt(value: u32) -> u32 {
-    let mut root = (f64::from(value)).sqrt() as u32;
-    while u64::from(root) * u64::from(root) > u64::from(value) {
-        root -= 1;
-    }
-    while u64::from(root + 1) * u64::from(root + 1) <= u64::from(value) {
-        root += 1;
-    }
-    root
 }
 
 /// A band's row of pulse costs for a frame size (`lm + 1`, from 0).
@@ -218,11 +213,12 @@ fn split(
             let point = range.decode(total) as i32;
             let (low, size);
             if point < ((half * (half + 1)) >> 1) {
-                theta = ((isqrt(8 * point as u32 + 1) - 1) >> 1) as i32;
+                theta = (((8 * point as u32 + 1).isqrt() - 1) >> 1) as i32;
                 size = theta + 1;
                 low = (theta * (theta + 1)) >> 1;
             } else {
-                theta = (2 * (steps + 1) - isqrt(8 * (total as i32 - point - 1) as u32 + 1) as i32)
+                theta = (2 * (steps + 1)
+                    - (8 * (total as i32 - point - 1) as u32 + 1).isqrt() as i32)
                     >> 1;
                 size = steps + 1 - theta;
                 low = total as i32 - (((steps + 1 - theta) * (steps + 2 - theta)) >> 1);
@@ -272,39 +268,35 @@ fn split(
 }
 
 /// One rotation pass over neighbours `stride` apart, up and back down.
-fn rotate(x: &mut [f32], stride: usize, c: f32, s: f32) {
+fn rotate(x: &mut [Shape], stride: usize, c: Weight, s: Weight) {
     let len = x.len();
     if len < stride + 1 {
         return;
     }
     for at in 0..len - stride {
         let (x1, x2) = (x[at], x[at + stride]);
-        x[at + stride] = c * x2 + s * x1;
-        x[at] = c * x1 - s * x2;
+        x[at + stride] = mul2(x2, c, x1, s);
+        x[at] = mul2_sub(x1, c, x2, s);
     }
     if len < 2 * stride + 1 {
         return;
     }
     for at in (0..len - 2 * stride).rev() {
         let (x1, x2) = (x[at], x[at + stride]);
-        x[at + stride] = c * x2 + s * x1;
-        x[at] = c * x1 - s * x2;
+        x[at + stride] = mul2(x2, c, x1, s);
+        x[at] = mul2_sub(x1, c, x2, s);
     }
 }
 
 /// Undoes the encoder's spreading of a band's pulses over its samples,
 /// which keeps a few pulses from sounding like a tone.
-fn unspread(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
+fn unspread(x: &mut [Shape], blocks: usize, pulses: usize, spread: usize) {
     const FACTOR: [usize; 3] = [15, 10, 5];
     let len = x.len();
     if 2 * pulses >= len || spread == SPREAD_NONE {
         return;
     }
-    let gain = len as f32 / (len + FACTOR[spread - 1] * pulses) as f32;
-    let theta = 0.5 * gain * gain;
-    let quarter_turn = 0.5 * core::f32::consts::PI;
-    let c = (quarter_turn * theta).cos();
-    let s = (quarter_turn * (1.0 - theta)).cos();
+    let (c, s) = spread_turn(len, FACTOR[spread - 1] * pulses);
     let mut stride2 = 0;
     if len >= 8 * blocks {
         // About the square root of the samples in a block.
@@ -322,23 +314,27 @@ fn unspread(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
 }
 
 /// Scales a vector to length `gain`.
-pub(crate) fn normalise(x: &mut [f32], gain: f32) {
-    let energy: f32 = 1e-15 + x.iter().map(|&value| value * value).sum::<f32>();
-    let scale = (1.0 / energy.sqrt()) * gain;
+pub(crate) fn normalise(x: &mut [Shape], gain: Weight) {
+    let by = to_length(power_of(x), gain);
     for value in x {
-        *value *= scale;
+        *value = scale(*value, by);
     }
 }
 
 /// A vector of `code`'s pulses, read and brought to length `gain`.
 /// Returns which of its blocks have a pulse.
-fn pulses(ctx: &mut Context<'_, '_>, x: &mut [f32], k: usize, blocks: usize, gain: f32) -> u32 {
+fn pulses(
+    ctx: &mut Context<'_, '_>,
+    x: &mut [Shape],
+    k: usize,
+    blocks: usize,
+    gain: Weight,
+) -> u32 {
     let n = x.len();
     let placed = &mut ctx.placed[..n];
-    let energy = pvq::decode(ctx.range, placed, k);
-    let scale = (1.0 / energy.sqrt()) * gain;
+    let by = to_length(whole_power(pvq::decode(ctx.range, placed, k)), gain);
     for (value, &pulse) in x.iter_mut().zip(placed.iter()) {
-        *value = scale * pulse as f32;
+        *value = scale_pulse(pulse, by);
     }
     unspread(x, blocks, k, ctx.spread);
     if blocks <= 1 {
@@ -356,12 +352,12 @@ fn pulses(ctx: &mut Context<'_, '_>, x: &mut [f32], k: usize, blocks: usize, gai
 #[allow(clippy::too_many_arguments)]
 fn partition(
     ctx: &mut Context<'_, '_>,
-    x: &mut [f32],
+    x: &mut [Shape],
     mut b: i32,
     mut blocks: usize,
-    lowband: Option<&[f32]>,
+    lowband: Option<&[Shape]>,
     mut lm: i32,
-    gain: f32,
+    gain: Weight,
     mut fill: u32,
 ) -> u32 {
     let n = x.len();
@@ -386,8 +382,8 @@ fn partition(
             false,
             &mut fill,
         );
-        let mid = split.mid as f32 * (1.0 / 32_768.0);
-        let side = split.side as f32 * (1.0 / 32_768.0);
+        let mid = weight_q15(split.mid);
+        let side = weight_q15(split.side);
         let mut delta = split.delta;
         if blocks_before > 1 && split.theta & 0x3fff != 0 {
             if split.theta > 8192 {
@@ -419,7 +415,7 @@ fn partition(
                 blocks,
                 low_first,
                 lm,
-                gain * mid,
+                mul(gain, mid),
                 fill,
             );
             let spare = mid_bits - (before - ctx.remaining_bits);
@@ -433,7 +429,7 @@ fn partition(
                 blocks,
                 low_second,
                 lm,
-                gain * side,
+                mul(gain, side),
                 fill >> blocks,
             ) << shift;
             mask
@@ -445,7 +441,7 @@ fn partition(
                 blocks,
                 low_second,
                 lm,
-                gain * side,
+                mul(gain, side),
                 fill >> blocks,
             ) << shift;
             let spare = side_bits - (before - ctx.remaining_bits);
@@ -459,7 +455,7 @@ fn partition(
                 blocks,
                 low_first,
                 lm,
-                gain * mid,
+                mul(gain, mid),
                 fill,
             );
             mask
@@ -488,14 +484,14 @@ fn partition(
         let all = (1u32 << blocks) - 1;
         fill &= all;
         if fill == 0 {
-            x.fill(0.0);
+            x.fill(ZERO);
             return 0;
         }
         let mask = match lowband {
             None => {
                 for value in x.iter_mut() {
                     ctx.seed = lcg(ctx.seed);
-                    *value = ((ctx.seed as i32) >> 20) as f32;
+                    *value = noise(ctx.seed);
                 }
                 all
             }
@@ -503,9 +499,9 @@ fn partition(
                 for (value, &low) in x.iter_mut().zip(lowband) {
                     ctx.seed = lcg(ctx.seed);
                     let dither = if ctx.seed & 0x8000 != 0 {
-                        1.0 / 256.0
+                        DITHER
                     } else {
-                        -1.0 / 256.0
+                        -DITHER
                     };
                     *value = low + dither;
                 }
@@ -519,14 +515,14 @@ fn partition(
 
 /// One step of a Haar transform over pairs `stride` apart: trades time
 /// resolution for frequency resolution, or back.
-fn haar(x: &mut [f32], n0: usize, stride: usize) {
-    const HALF_ROOT: f32 = core::f32::consts::FRAC_1_SQRT_2;
+fn haar(x: &mut [Shape], n0: usize, stride: usize) {
+    const HALF_ROOT: Weight = weight(core::f64::consts::FRAC_1_SQRT_2);
     for i in 0..stride {
         for j in 0..n0 >> 1 {
             let (a, b) = (stride * 2 * j + i, stride * (2 * j + 1) + i);
-            let (first, second) = (HALF_ROOT * x[a], HALF_ROOT * x[b]);
-            x[a] = first + second;
-            x[b] = first - second;
+            let (first, second) = (x[a], x[b]);
+            x[a] = mul2(first, HALF_ROOT, second, HALF_ROOT);
+            x[b] = mul2_sub(first, HALF_ROOT, second, HALF_ROOT);
         }
     }
 }
@@ -539,9 +535,9 @@ const ORDER: [usize; 30] = [
 
 /// Samples that lie block by block interleaved are gathered block after
 /// block (`gather`), or the other way round.
-fn reorder(x: &mut [f32], n0: usize, stride: usize, hadamard: bool, gather: bool) {
+fn reorder(x: &mut [Shape], n0: usize, stride: usize, hadamard: bool, gather: bool) {
     let n = n0 * stride;
-    let mut copy = [0f32; MAX_BAND];
+    let mut copy = [ZERO; MAX_BAND];
     copy[..n].copy_from_slice(&x[..n]);
     for i in 0..stride {
         let block = if hadamard { ORDER[stride - 2 + i] } else { i };
@@ -560,13 +556,13 @@ fn reorder(x: &mut [f32], n0: usize, stride: usize, hadamard: bool, gather: bool
 #[allow(clippy::too_many_arguments)]
 fn band(
     ctx: &mut Context<'_, '_>,
-    x: &mut [f32],
+    x: &mut [Shape],
     b: i32,
     mut blocks: usize,
-    mut lowband: Option<&mut [f32]>,
+    mut lowband: Option<&mut [Shape]>,
     lm: i32,
-    lowband_out: Option<&mut [f32]>,
-    gain: f32,
+    lowband_out: Option<&mut [Shape]>,
+    gain: Weight,
     mut fill: u32,
 ) -> u32 {
     let n = x.len();
@@ -649,9 +645,9 @@ fn band(
     }
     blocks <<= recombine;
     if let Some(out) = lowband_out {
-        let scale = (n as f32).sqrt();
+        let by = root(n);
         for (out, &value) in out.iter_mut().zip(x.iter()) {
-            *out = scale * value;
+            *out = scale(value, by);
         }
     }
     mask & ((1 << blocks) - 1)
@@ -660,20 +656,20 @@ fn band(
 /// A band of one sample for each channel: only its sign is sent.
 fn single(
     ctx: &mut Context<'_, '_>,
-    x: &mut [f32],
-    y: Option<&mut [f32]>,
-    lowband_out: Option<&mut [f32]>,
+    x: &mut [Shape],
+    y: Option<&mut [Shape]>,
+    lowband_out: Option<&mut [Shape]>,
 ) -> u32 {
-    let sign = |ctx: &mut Context<'_, '_>| -> f32 {
+    let sign = |ctx: &mut Context<'_, '_>| -> Shape {
         let mut negative = false;
         if ctx.remaining_bits >= 1 << BITRES {
             negative = ctx.range.decode_bits(1) != 0;
             ctx.remaining_bits -= 1 << BITRES;
         }
         if negative {
-            -1.0
+            -UNIT
         } else {
-            1.0
+            UNIT
         }
     };
     x[0] = sign(ctx);
@@ -687,27 +683,28 @@ fn single(
 }
 
 /// Mid and side back to left and right, each of unit length again.
-fn merge(x: &mut [f32], y: &mut [f32], mid: f32) {
-    let mut cross = 0f32;
-    let mut side = 0f32;
+fn merge(x: &mut [Shape], y: &mut [Shape], mid: Weight) {
+    let mut cross: Power = Power::default();
+    let mut side: Power = Power::default();
     for (&a, &b) in x.iter().zip(y.iter()) {
-        cross += b * a;
-        side += b * b;
+        cross += product(b, a);
+        side += product(b, b);
     }
-    cross *= mid;
-    let left = mid * mid + side - 2.0 * cross;
-    let right = mid * mid + side + 2.0 * cross;
-    if right < 6e-4 || left < 6e-4 {
+    cross = power_times(cross, mid);
+    let left = square(mid) + side - (cross + cross);
+    let right = square(mid) + side + (cross + cross);
+    const LEAST: Power = power(6e-4);
+    if right < LEAST || left < LEAST {
         y.copy_from_slice(x);
         return;
     }
-    let left_gain = 1.0 / left.sqrt();
-    let right_gain = 1.0 / right.sqrt();
+    let left_gain = to_length(left, ONE);
+    let right_gain = to_length(right, ONE);
     for (a, b) in x.iter_mut().zip(y.iter_mut()) {
-        let l = mid * *a;
+        let l = mul(*a, mid);
         let r = *b;
-        *a = left_gain * (l - r);
-        *b = right_gain * (l + r);
+        *a = scale(l - r, left_gain);
+        *b = scale(l + r, right_gain);
     }
 }
 
@@ -715,13 +712,13 @@ fn merge(x: &mut [f32], y: &mut [f32], mid: f32) {
 #[allow(clippy::too_many_arguments)]
 fn band_stereo(
     ctx: &mut Context<'_, '_>,
-    x: &mut [f32],
-    y: &mut [f32],
+    x: &mut [Shape],
+    y: &mut [Shape],
     mut b: i32,
     blocks: usize,
-    lowband: Option<&mut [f32]>,
+    lowband: Option<&mut [Shape]>,
     lm: i32,
-    lowband_out: Option<&mut [f32]>,
+    lowband_out: Option<&mut [Shape]>,
     mut fill: u32,
 ) -> u32 {
     let n = x.len();
@@ -730,8 +727,8 @@ fn band_stereo(
     }
     let fill_before = fill;
     let split = split(ctx, n, &mut b, blocks, blocks, lm, true, &mut fill);
-    let mid = split.mid as f32 * (1.0 / 32_768.0);
-    let side = split.side as f32 * (1.0 / 32_768.0);
+    let mid = weight_q15(split.mid);
+    let side = weight_q15(split.side);
     let mask;
     if n == 2 {
         // Mid and side are at right angles, so with two samples the side
@@ -744,11 +741,7 @@ fn band_stereo(
         mid_bits -= side_bits;
         let swapped = split.theta > 8192;
         ctx.remaining_bits -= split.used + side_bits;
-        let sign = if side_bits != 0 && ctx.range.decode_bits(1) != 0 {
-            -1.0
-        } else {
-            1.0
-        };
+        let turned = side_bits != 0 && ctx.range.decode_bits(1) != 0;
         let (main, other) = if swapped {
             (&mut *y, &mut *x)
         } else {
@@ -762,16 +755,19 @@ fn band_stereo(
             lowband,
             lm,
             lowband_out,
-            1.0,
+            ONE,
             fill_before,
         );
         if ctx.unheard {
             return 0;
         }
-        other[0] = -sign * main[1];
-        other[1] = sign * main[0];
+        (other[0], other[1]) = if turned {
+            (main[1], -main[0])
+        } else {
+            (-main[1], main[0])
+        };
         for (a, b) in x.iter_mut().zip(y.iter_mut()) {
-            let (m, s) = (mid * *a, side * *b);
+            let (m, s) = (mul(*a, mid), mul(*b, side));
             *a = m - s;
             *b = m + s;
         }
@@ -791,7 +787,7 @@ fn band_stereo(
                 lowband,
                 lm,
                 lowband_out,
-                1.0,
+                ONE,
                 fill,
             );
             let spare = mid_bits - (before - ctx.remaining_bits);
@@ -834,7 +830,7 @@ fn band_stereo(
                 lowband,
                 lm,
                 lowband_out,
-                1.0,
+                ONE,
                 fill,
             );
             mask = both;
@@ -879,8 +875,8 @@ pub(crate) struct Frame<'a> {
 pub(crate) fn decode(
     range: &mut RangeDecoder<'_>,
     frame: &Frame<'_>,
-    x: &mut [f32],
-    mut y: Option<&mut [f32]>,
+    x: &mut [Shape],
+    mut y: Option<&mut [Shape]>,
     masks: &mut [u8; 2 * BANDS],
     seed: &mut u32,
 ) {
@@ -891,8 +887,8 @@ pub(crate) fn decode(
     let edge = |band: usize| m * t::BANDS[band] as usize;
     let norm_offset = edge(frame.start);
     // The decoded bands as later bands fold from them.
-    let mut norm = [0f32; NORM];
-    let mut norm2 = [0f32; NORM];
+    let mut norm = [ZERO; NORM];
+    let mut norm2 = [ZERO; NORM];
     let mut lowband_offset = 0;
     let mut update_lowband = true;
     let mut dual_stereo = frame.dual_stereo;
@@ -909,8 +905,8 @@ pub(crate) fn decode(
         placed: [0; MAX_BAND],
         unheard: false,
     };
-    let mut source = [0f32; MAX_BAND];
-    let mut source2 = [0f32; MAX_BAND];
+    let mut source = [ZERO; MAX_BAND];
+    let mut source2 = [ZERO; MAX_BAND];
     for i in frame.start..frame.end {
         ctx.band = i;
         let last = i == frame.end - 1;
@@ -995,7 +991,7 @@ pub(crate) fn decode(
             // From here on both channels fold from their mean.
             dual_stereo = false;
             for (a, &b) in norm[..out_at].iter_mut().zip(&norm2[..out_at]) {
-                *a = 0.5 * (*a + b);
+                *a = half(*a + b);
             }
         }
         // The folding source is copied: the band's own output goes to the
@@ -1034,7 +1030,7 @@ pub(crate) fn decode(
                     lowband,
                     lm as i32,
                     out,
-                    1.0,
+                    ONE,
                     x_mask,
                 );
                 let out2 = if last || ctx.unheard {
@@ -1050,7 +1046,7 @@ pub(crate) fn decode(
                     lowband2,
                     lm as i32,
                     out2,
-                    1.0,
+                    ONE,
                     y_mask,
                 );
             }
@@ -1078,7 +1074,7 @@ pub(crate) fn decode(
                     lowband,
                     lm as i32,
                     out,
-                    1.0,
+                    ONE,
                     x_mask | y_mask,
                 );
                 y_mask = x_mask;
@@ -1097,24 +1093,23 @@ pub(crate) fn decode(
 /// does not drop out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn anti_collapse(
-    x: &mut [f32],
+    x: &mut [Shape],
     masks: &[u8; 2 * BANDS],
     lm: usize,
     channels: usize,
     size: usize,
     start: usize,
     end: usize,
-    energy: &[f32; 2 * BANDS],
-    before: &[f32; 2 * BANDS],
-    before2: &[f32; 2 * BANDS],
+    energies: &[Energy; 2 * BANDS],
+    before: &[Energy; 2 * BANDS],
+    before2: &[Energy; 2 * BANDS],
     pulses: &[i32; BANDS],
     mut seed: u32,
 ) {
     for i in start..end {
         let n0 = (t::BANDS[i + 1] - t::BANDS[i]) as usize;
         let depth = ((1 + pulses[i]) as usize / n0) >> lm;
-        let threshold = 0.5 * exp2(-0.125 * depth as f32);
-        let root = 1.0 / ((n0 << lm) as f32).sqrt();
+        let threshold = half(exp2(energy_times(const { energy(-0.125) }, depth as u32)));
         for c in 0..channels {
             let mut prev1 = before[c * BANDS + i];
             let mut prev2 = before2[c * BANDS + i];
@@ -1122,13 +1117,14 @@ pub(crate) fn anti_collapse(
                 prev1 = prev1.max(before[BANDS + i]);
                 prev2 = prev2.max(before2[BANDS + i]);
             }
-            let fall = (energy[c * BANDS + i] - prev1.min(prev2)).max(0.0);
+            let fall = (energies[c * BANDS + i] - prev1.min(prev2)).max(ZERO);
             // Short blocks hold less energy than a long one.
-            let mut r = 2.0 * exp2(-fall);
+            let mut r = exp2(-fall);
             if lm == 3 {
-                r *= core::f32::consts::SQRT_2;
+                r = mul(r, const { weight(core::f64::consts::FRAC_1_SQRT_2) });
+                r += r;
             }
-            r = threshold.min(r) * root;
+            r = over_root(threshold.min(r + r), n0 << lm);
             let band = &mut x[c * size + ((t::BANDS[i] as usize) << lm)..][..n0 << lm];
             let mut refill = false;
             for k in 0..1 << lm {
@@ -1141,57 +1137,49 @@ pub(crate) fn anti_collapse(
                 }
             }
             if refill {
-                normalise(band, 1.0);
+                normalise(band, ONE);
             }
         }
     }
 }
 
-/// Two to the power of `x`, as the reference approximates it.
-pub(crate) fn exp2(x: f32) -> f32 {
-    let whole = x.floor();
-    if whole < -50.0 {
-        return 0.0;
-    }
-    let fraction = x - whole;
-    let curve = 0.999_925_2
-        + fraction * (0.695_833_54 + fraction * (0.226_067_16 + 0.078_024_52 * fraction));
-    let bits = curve.to_bits().wrapping_add((whole as i32 as u32) << 23) & 0x7fff_ffff;
-    f32::from_bits(bits)
+/// The energy and width of each band of `start..end`, for `exponent`.
+pub(crate) fn loud_bands(
+    energies: &[Energy],
+    start: usize,
+    end: usize,
+    m: usize,
+) -> impl Iterator<Item = (Energy, usize)> + '_ {
+    (start..end).map(move |band| {
+        let bins = m * (t::BANDS[band + 1] - t::BANDS[band]) as usize;
+        (energies[band] + t::MEAN_ENERGY[band], bins)
+    })
 }
 
-/// Unit shapes times each band's energy: the frame's spectrum.
-/// `bound` cuts it off where a lower output rate ends.
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+/// Unit shapes in `x` times each band's energy, in place: the frame's
+/// spectrum. `bound` cuts it off where a lower output rate ends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn denormalise(
-    x: &[f32],
-    spectrum: &mut [f32],
-    energy: &[f32],
+    x: &mut [Shape],
+    energies: &[Energy],
     start: usize,
     end: usize,
     m: usize,
     downsample: usize,
-    silence: bool,
+    exponent: Exponent,
 ) {
-    let n = spectrum.len();
     let mut bound = m * t::BANDS[end] as usize;
     if downsample != 1 {
-        bound = bound.min(n / downsample);
+        bound = bound.min(x.len() / downsample);
     }
-    let (start, end) = if silence {
-        bound = 0;
-        (0, 0)
-    } else {
-        (start, end)
-    };
-    spectrum[..m * t::BANDS[start] as usize].fill(0.0);
-    for band in start..end {
-        let from = m * t::BANDS[band] as usize;
-        let to = m * t::BANDS[band + 1] as usize;
-        let gain = exp2((energy[band] + t::MEAN_ENERGY[band]).min(32.0));
-        for (out, &value) in spectrum[from..to].iter_mut().zip(&x[from..to]) {
-            *out = value * gain;
+    x[..m * t::BANDS[start] as usize].fill(ZERO);
+    let mut from = m * t::BANDS[start] as usize;
+    for (energy, bins) in loud_bands(energies, start, end, m) {
+        let gain = loudness(energy, exponent);
+        for value in &mut x[from..from + bins] {
+            *value = scale(*value, gain);
         }
+        from += bins;
     }
-    spectrum[bound.min(n)..].fill(0.0);
+    x[bound..].fill(ZERO);
 }

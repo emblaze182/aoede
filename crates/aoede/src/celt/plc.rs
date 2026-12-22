@@ -15,6 +15,8 @@
 use super::tables as t;
 use super::{HISTORY, OVERLAP};
 
+/// A coefficient of the predictor.
+pub(crate) type Tap = f32;
 /// The predictor's order.
 pub(crate) const ORDER: usize = 24;
 /// As far back as a pitch period is looked for and copied from.

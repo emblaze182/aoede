@@ -2,6 +2,7 @@
 //! spectral frequencies and from those to prediction coefficients
 //! (RFC 6716, sections 4.2.7.5.2 to 4.2.7.5.8).
 
+use super::analysis::{closeness, distance, Closeness, Distance, FARTHEST};
 use super::math::{inverse_q, mla_w16, mul_high, mul_w32, round_shift, round_shift64, saturate16};
 use super::tables as t;
 use super::MAX_ORDER;
@@ -347,19 +348,12 @@ pub(crate) fn inverse_gain_q30(coefficients_q12: &[i16]) -> i32 {
 
 // ---- The encoder's side ----
 
-/// Steps of the grid on which the root search looks for a change of sign,
-/// from frequency zero to half the rate, and the angle of one; and the
-/// halvings of a step that holds a root before the line through its ends
-/// gives the root. The result is Q15, 128 to a step.
-const STEPS: usize = 256;
-const STEP_ANGLE: f64 = core::f64::consts::PI / STEPS as f64;
-const HALVINGS: usize = 4;
-
-/// The cosine of each step of the grid, `cos(pi k / 256)`, as the build
-/// image's maths library gives it.
+/// The cosine of each step of the grid on which the root search looks for
+/// a change of sign, `cos(pi k / 256)`, as the build image's maths library
+/// gives it.
 #[allow(clippy::approx_constant)] // Values of the grid, not constants used.
 #[rustfmt::skip]
-const GRID: [f64; STEPS + 1] = [
+pub(super) const GRID: [f64; 257] = [
     1.0, 0.9999247018391445, 0.9996988186962042, 0.9993223845883495, 0.9987954562051724,
     0.9981181129001492, 0.9972904566786902, 0.996312612182778, 0.9951847266721969,
     0.9939069700023561, 0.99247953459871, 0.99090263542778, 0.989176509964781, 0.9873014181578584,
@@ -426,112 +420,6 @@ const GRID: [f64; STEPS + 1] = [
     -0.9996988186962042, -0.9999247018391445, -1.0,
 ];
 
-/// The line spectral frequencies, in Q15, of a predictor `a` (a sample is
-/// predicted as the sum of `a[j]` times the sample `j + 1` back). None if
-/// the predictor's roots cannot all be found, as for an unstable one.
-pub(crate) fn from_predictor(a: &[f64]) -> Option<[i16; MAX_ORDER]> {
-    const _: () = assert!(GRID.len() == STEPS + 1);
-    let order = a.len();
-    let half = order / 2;
-    // The filter 1 - sum a z^-j, and its two mirror sums; a root at the
-    // edge is divided out of each, which leaves two symmetric halves.
-    let mut c = [0f64; MAX_ORDER + 2];
-    c[0] = 1.0;
-    for (to, &from) in c[1..=order].iter_mut().zip(a) {
-        *to = -from;
-    }
-    let mut p = [0f64; MAX_ORDER + 1];
-    let mut q = [0f64; MAX_ORDER + 1];
-    for k in 0..=order {
-        let sum = c[k] + c[order + 1 - k];
-        let difference = c[k] - c[order + 1 - k];
-        p[k] = if k == 0 { sum } else { sum - p[k - 1] };
-        q[k] = if k == 0 {
-            difference
-        } else {
-            difference + q[k - 1]
-        };
-    }
-    // Each as a sum of Chebyshev polynomials in the cosine of the
-    // frequency.
-    let series = |poly: &[f64; MAX_ORDER + 1]| {
-        let mut g = [0f64; MAX_ORDER / 2 + 1];
-        g[0] = poly[half];
-        for m in 1..=half {
-            g[m] = 2.0 * poly[half - m];
-        }
-        g
-    };
-    let series = [series(&p), series(&q)];
-    let value = |which: usize, x: f64| {
-        let g = &series[which];
-        let (mut b1, mut b2) = (0f64, 0f64);
-        for m in (1..=half).rev() {
-            let b0 = g[m] + 2.0 * x * b1 - b2;
-            b2 = b1;
-            b1 = b0;
-        }
-        g[0] + x * b1 - b2
-    };
-
-    // The roots of the two take turns from frequency zero up. Each is
-    // found in the angle: at `angle` past the start of a step of the grid,
-    // the cosine is the start's turned by that angle, whose own cosine and
-    // sine short series give to the precision of f64 over a step.
-    let mut nlsf = [0i16; MAX_ORDER];
-    let mut found = 0;
-    let mut which = 0;
-    let mut low_angle = 0.0;
-    let mut low_value = value(which, GRID[0]);
-    let mut step = 1;
-    while step <= STEPS && found < order {
-        let high_value = value(which, GRID[step]);
-        if low_value * high_value <= 0.0 && low_value != high_value {
-            // A root in this step: halved a few times, by selects and not
-            // by a branch on the sign, which the processor could not
-            // foresee; then the line through what is left. The sine of
-            // the step's start is the cosine a quarter turn away.
-            let (start_cos, start_sin) = (GRID[step - 1], GRID[(step - 1).abs_diff(STEPS / 2)]);
-            let turned = |angle: f64| {
-                let square = angle * angle;
-                let cos = 1.0 - square * (0.5 - square * (1.0 / 24.0));
-                let sin = angle * (1.0 - square * (1.0 / 6.0 - square * (1.0 / 120.0)));
-                start_cos * cos - start_sin * sin
-            };
-            let (mut a_angle, mut a_v) = (low_angle, low_value);
-            let (mut b_angle, mut b_v) = (STEP_ANGLE, high_value);
-            for _ in 0..HALVINGS {
-                let middle = 0.5 * (a_angle + b_angle);
-                let middle_value = value(which, turned(middle));
-                let below = a_v * middle_value <= 0.0;
-                b_angle = if below { middle } else { b_angle };
-                b_v = if below { middle_value } else { b_v };
-                a_angle = if below { a_angle } else { middle };
-                a_v = if below { a_v } else { middle_value };
-            }
-            let angle = if a_v == b_v {
-                0.5 * (a_angle + b_angle)
-            } else {
-                a_angle + (b_angle - a_angle) * a_v / (a_v - b_v)
-            };
-            // In Q15 of half the rate, a step of the grid is 128.
-            let q15 = (step - 1) as f64 * 128.0 + angle * (32_768.0 / core::f64::consts::PI);
-            nlsf[found] = q15.round().clamp(1.0, 32_767.0) as i16;
-            found += 1;
-            // The other polynomial's next root lies beyond this one,
-            // maybe in the same step.
-            which ^= 1;
-            low_angle = angle;
-            low_value = value(which, turned(angle));
-        } else {
-            low_angle = 0.0;
-            low_value = high_value;
-            step += 1;
-        }
-    }
-    (found == order).then_some(nlsf)
-}
-
 impl Book {
     /// The indices that stand for frequencies nearest to `target`: the
     /// best few vectors of the first book are tried, each with the
@@ -539,7 +427,7 @@ impl Book {
     pub(crate) fn quantise(&self, target: &[i16], tried: usize) -> [i8; MAX_ORDER + 1] {
         let order = self.order;
         // An error counts more where frequencies lie close together.
-        let mut weight = [0f32; MAX_ORDER];
+        let mut weight = [Closeness::default(); MAX_ORDER];
         for at in 0..order {
             let below = if at == 0 {
                 0
@@ -552,26 +440,25 @@ impl Book {
                 i32::from(target[at + 1])
             };
             let here = i32::from(target[at]);
-            weight[at] = 1.0 / (here - below).max(1) as f32 + 1.0 / (above - here).max(1) as f32;
+            weight[at] = closeness(here - below, above - here);
         }
-        let error = |nlsf: &[i16]| -> f32 {
-            let mut sum = 0.0;
+        let error = |nlsf: &[i16]| -> Distance {
+            let mut sum = Distance::default();
             for at in 0..order {
-                let difference = f32::from(nlsf[at]) - f32::from(target[at]);
-                sum += weight[at] * difference * difference;
+                sum += distance(i32::from(nlsf[at]) - i32::from(target[at]), weight[at]);
             }
             sum
         };
 
         // The first book's vectors by their own distance.
-        let mut best = [(f32::MAX, 0usize); 16];
+        let mut best = [(FARTHEST, 0usize); 16];
         let best = &mut best[..tried.clamp(1, 16)];
         for first in 0..32 {
             let vector = &self.cb1_q8[first * order..][..order];
-            let mut sum = 0.0;
+            let mut sum = Distance::default();
             for at in 0..order {
-                let difference = f32::from(vector[at]) * 128.0 - f32::from(target[at]);
-                sum += weight[at] * difference * difference;
+                let difference = (i32::from(vector[at]) << 7) - i32::from(target[at]);
+                sum += distance(difference, weight[at]);
             }
             let mut entry = (sum, first);
             for slot in best.iter_mut() {
@@ -582,7 +469,7 @@ impl Book {
         }
 
         let mut chosen = [0i8; MAX_ORDER + 1];
-        let mut least = f32::MAX;
+        let mut least = FARTHEST;
         for &(_, first) in best.iter() {
             let mut indices = [0i8; MAX_ORDER + 1];
             indices[0] = first as i8;
@@ -630,6 +517,7 @@ impl Book {
 
 #[cfg(test)]
 mod tests {
+    use super::super::analysis::{from_predictor, tap, Tap};
     use super::*;
 
     /// The roots as exactly as f64 finds them: the same polynomials,
@@ -721,7 +609,8 @@ mod tests {
                     .iter()
                     .map(|&value| f64::from(value) / 4096.0)
                     .collect();
-                let found = from_predictor(&a).expect("every root found");
+                let taps: Vec<Tap> = a.iter().map(|&value| tap(value)).collect();
+                let found = from_predictor(&taps).expect("every root found");
                 let exact = exact_roots(&a);
                 assert_eq!(exact.len(), order);
                 for (&got, &want) in found[..order].iter().zip(&exact) {

@@ -11,6 +11,8 @@
     clippy::approx_constant
 )]
 
+use crate::num::{energies, weights, Energy, Weight};
+
 /// Where each band starts, in bins of a 2.5 ms frame (200 Hz each); one more for the end.
 #[rustfmt::skip]
 pub(crate) static BANDS: [i16; 22] = [
@@ -124,17 +126,17 @@ pub(crate) static ENERGY_MODEL: [u8; 336] = [
 
 /// Each band's mean energy, in base-2 log units.
 #[rustfmt::skip]
-pub(crate) static MEAN_ENERGY: [f32; 25] = [
+pub(crate) static MEAN_ENERGY: [Energy; 25] = energies(&[
     6.437500, 6.250000, 5.750000, 5.312500, 5.062500,
     4.812500, 4.500000, 4.375000, 4.875000, 4.687500,
     4.562500, 4.437500, 4.875000, 4.625000, 4.312500,
     4.500000, 4.375000, 4.625000, 4.750000, 4.437500,
     3.750000, 3.750000, 3.750000, 3.750000, 3.750000,
-];
+]);
 
 /// The rising half of the window over the 120 samples two frames share.
 #[rustfmt::skip]
-pub(crate) static WINDOW: [f32; 120] = [
+pub(crate) static WINDOW: [Weight; 120] = weights(&[
     6.7286966e-05, 0.00060551348, 0.0016815970, 0.0032947962, 0.0054439943,
     0.0081276923, 0.011344001, 0.015090633, 0.019364886, 0.024163635,
     0.029483315, 0.035319905, 0.041668911, 0.048525347, 0.055883718,
@@ -159,11 +161,11 @@ pub(crate) static WINDOW: [f32; 120] = [
     0.99843728, 0.99882195, 0.99913147, 0.99937606, 0.99956527,
     0.99970802, 0.99981248, 0.99988613, 0.99993565, 0.99996697,
     0.99998518, 0.99999457, 0.99999859, 0.99999982, 1.0000000,
-];
+]);
 
 /// The transform's rotations for its four sizes, one after the other.
 #[rustfmt::skip]
-pub(crate) static MDCT_TWIDDLES: [f32; 1800] = [
+pub(crate) static MDCT_TWIDDLES: [Weight; 1800] = weights(&[
     0.99999994, 0.99999321, 0.99997580, 0.99994773,
     0.99990886, 0.99985933, 0.99979913, 0.99972820,
     0.99964654, 0.99955416, 0.99945110, 0.99933738,
@@ -614,11 +616,11 @@ pub(crate) static MDCT_TWIDDLES: [f32; 1800] = [
     -0.95206273, -0.95974404, -0.96676767, -0.97312868,
     -0.97882277, -0.98384601, -0.98819500, -0.99186671,
     -0.99485862, -0.99716878, -0.99879545, -0.99973762,
-];
+]);
 
 /// The 480 roots of unity, as pairs of cosine and minus sine.
 #[rustfmt::skip]
-pub(crate) static FFT_TWIDDLES: [f32; 960] = [
+pub(crate) static FFT_TWIDDLES: [Weight; 960] = weights(&[
     1.0000000, -0.0000000, 0.99991433, -0.013089596,
     0.99965732, -0.026176948, 0.99922904, -0.039259816,
     0.99862953, -0.052335956, 0.99785892, -0.065403129,
@@ -859,4 +861,4 @@ pub(crate) static FFT_TWIDDLES: [f32; 960] = [
     0.99691733, 0.078459096, 0.99785892, 0.065403129,
     0.99862953, 0.052335956, 0.99922904, 0.039259816,
     0.99965732, 0.026176948, 0.99991433, 0.013089596,
-];
+]);

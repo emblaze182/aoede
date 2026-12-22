@@ -1,8 +1,8 @@
 //! The Opus encoder through the Opus decoder: packets of every length it
 //! makes, at 8 and 16 kHz.
 
-use aoede::silk::{self, Output};
-use aoede::EncodeError;
+use aoede::silk::{self, Output, Rate};
+use aoede::{Decoder, EncodeError, Encoder};
 
 /// A tone that glides, with a little noise in it.
 fn signal(hertz: usize, samples: usize) -> Vec<i16> {
@@ -183,4 +183,43 @@ fn copies_follow_the_loss_the_far_side_reports() {
     assert!(with[301..].iter().all(|&copy| !copy));
     // A far side that cannot use copies gets none, whatever it loses.
     assert!(copies_in(false, &reports).iter().all(|&copy| !copy));
+}
+
+/// A buffer too small for a packet, however coarsely it is coded: the
+/// packet is refused, and never given out cut off. The next one is made as
+/// if that one had been lost.
+#[test]
+fn a_packet_that_does_not_fit_is_refused_and_not_cut_off() {
+    let mut seed = 5u32;
+    let noise: Vec<i16> = (0..960)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i16 >> 4
+        })
+        .collect();
+    let (mut refused, mut made) = (0, 0);
+    for room in (2..400).step_by(7) {
+        let mut encoder = Encoder::new(Rate::Hz8000, 16_000);
+        let mut decoder = Decoder::at(Output::Hz8000);
+        for _ in 0..4 {
+            let mut bytes = [0u8; 400];
+            let mut heard = [0i16; 960];
+            match encoder.encode_packet(&noise[..480], &mut bytes[..room]) {
+                Ok(length) => {
+                    made += 1;
+                    decoder.decode(&bytes[..length], &mut heard).unwrap();
+                    assert_eq!(decoder.final_range(), encoder.final_range(), "{room} bytes");
+                }
+                Err(EncodeError::OutputTooSmall) => {
+                    refused += 1;
+                    decoder.conceal(&mut heard[..480]);
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(
+        refused >= 10 && made >= 100,
+        "{refused} refused, {made} made"
+    );
 }

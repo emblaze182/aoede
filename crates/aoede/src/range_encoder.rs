@@ -157,7 +157,7 @@ impl<'a> RangeEncoder<'a> {
 
     /// `count` raw bits, at most 25.
     pub fn encode_bits(&mut self, value: u32, count: u32) {
-        if self.window_bits + count > 32 {
+        if self.window_bits + count >= 32 {
             while self.window_bits >= SYMBOL_BITS {
                 self.write_back(self.window & SYMBOL_MAX);
                 self.window >>= SYMBOL_BITS;

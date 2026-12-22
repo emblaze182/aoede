@@ -21,16 +21,26 @@
 //! **What a decoder keeps** from one packet to the next is under 6 KB, so
 //! that a server holding many calls keeps them in its caches. What only
 //! some streams need is made by the first frame that needs it, on the
-//! heap, once: CELT's state, 18 KB, by the first CELT frame or hybrid
+//! heap: CELT's state, 18 KB, by the first CELT frame or hybrid
 //! frame whose upper part is heard; in a decoder of two channels the
-//! side's SILK state, 5 KB, by the first frame that codes two. Speech in
-//! SILK alone never allocates in `decode`. Room for one packet's samples
-//! in floating point is allocated with the decoder.
+//! side's SILK state, 5 KB, by the first frame that codes two, and again
+//! after CELT frames, which start SILK afresh. Speech in SILK alone of one
+//! channel never allocates in `decode`. Room for one packet's samples
+//! before they are rounded, 4 KB at 8 kHz to 46 KB for two channels at
+//! 48 kHz, is allocated with the decoder.
 
 use crate::celt;
+use crate::num::{
+    add, bend, bend_for, from_i16, from_unit, mul, mul2, part, same_side, to_i16, to_unit, Sound,
+    Weight, FULL, ONE, ZERO,
+};
 use crate::packet::{self, Bandwidth, Mode, Toc};
 use crate::range::RangeDecoder;
 use crate::silk;
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// Why a packet could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -44,6 +54,8 @@ pub enum DecodeError {
 const MAX_PACKET_MS: usize = 120;
 /// The longest frame at the highest output rate: 60 ms at 48 kHz.
 const MAX_FRAME: usize = 2_880;
+/// The longest piece that is concealed at once, 20 ms, at that rate.
+const MAX_PIECE: usize = 960;
 
 pub struct Decoder {
     output: silk::Output,
@@ -58,15 +70,19 @@ pub struct Decoder {
     /// CELT frame towards CELT.
     last_mode: Option<Mode>,
     last_redundancy: bool,
+    /// The mode of the last packet that came, which concealing does not
+    /// change, and the length of its frames in steps of 2.5 ms.
+    packet_mode: Option<Mode>,
+    packet_ticks: usize,
     /// How hard the last packet's end was bent back from full scale, in
     /// each channel.
-    soft_clip: [f32; 2],
+    soft_clip: [Weight; 2],
     /// Whether CELT's part of a hybrid frame is read past where none of it
     /// can be heard.
     skip_unheard: bool,
-    /// Room for a packet's samples in floating point, for the frames that
+    /// Room for a packet's samples before they are rounded, for the frames that
     /// need it; kept so that it is not cleared for every packet.
-    scratch: Vec<f32>,
+    scratch: Vec<Sound>,
     final_range: u32,
 }
 
@@ -111,9 +127,11 @@ impl Decoder {
             celt: None,
             last_mode: None,
             last_redundancy: false,
-            soft_clip: [0.0; 2],
+            packet_mode: None,
+            packet_ticks: 8,
+            soft_clip: [ZERO; 2],
             skip_unheard: false,
-            scratch: vec![0.0; outputs * output.hertz() * MAX_PACKET_MS / 1000],
+            scratch: vec![ZERO; outputs * output.hertz() * MAX_PACKET_MS / 1000],
             final_range: 0,
         }
     }
@@ -147,32 +165,37 @@ impl Decoder {
         }
     }
 
-    /// Decodes a packet's frames into `out`, with `pcm` as working room.
+    /// Decodes a packet's frames into `out`, with `pcm` as working room;
+    /// with `recover` not the frames, but the copies in them of the frames
+    /// before.
     fn packet(
         &mut self,
-        frames: &packet::Frames<'_>,
+        frames: &[&[u8]],
+        toc: &Toc,
+        recover: bool,
         each: usize,
         out: &mut [i16],
-        pcm: &mut [f32],
+        pcm: &mut [Sound],
     ) -> Result<(), DecodeError> {
-        // Which frames came out in floating point.
-        let mut floating = [false; packet::MAX_FRAMES];
+        // Which frames came out in `pcm`, not yet rounded.
+        let mut unrounded = [false; packet::MAX_FRAMES];
         let chunks = out.chunks_exact_mut(each).zip(pcm.chunks_exact_mut(each));
-        for ((frame, (out, pcm)), floating) in frames.frames().iter().zip(chunks).zip(&mut floating)
-        {
-            *floating = self.frame(frame, &frames.toc, out, pcm)?;
+        self.packet_mode = Some(toc.mode);
+        self.packet_ticks = usize::from(toc.frame_samples) / 120;
+        for ((frame, (out, pcm)), unrounded) in frames.iter().zip(chunks).zip(&mut unrounded) {
+            *unrounded = self.frame(frame, toc, recover, out, pcm)?;
         }
         // Plain SILK frames are whole numbers within full scale: there is
         // nothing to bend or to round, unless a bend is still being
         // carried on from the packet before.
-        if self.soft_clip == [0.0; 2] && !floating.contains(&true) {
+        if self.soft_clip == [ZERO; 2] && !unrounded.contains(&true) {
             return Ok(());
         }
         let chunks = out.chunks_exact(each).zip(pcm.chunks_exact_mut(each));
-        for ((out, pcm), &floating) in chunks.zip(&floating) {
-            if !floating {
+        for ((out, pcm), &unrounded) in chunks.zip(&unrounded) {
+            if !unrounded {
                 for (value, &sample) in pcm.iter_mut().zip(out) {
-                    *value = f32::from(sample);
+                    *value = from_i16(sample);
                 }
             }
         }
@@ -200,14 +223,16 @@ impl Decoder {
         }
         let out = out.get_mut(..total).ok_or(DecodeError::OutputTooSmall)?;
         let mut scratch = core::mem::take(&mut self.scratch);
-        let result = self.packet(&frames, each, out, &mut scratch[..total]);
+        let pcm = &mut scratch[..total];
+        let result = self.packet(frames.frames(), &toc, false, each, out, pcm);
         self.scratch = scratch;
         result.map(|()| total)
     }
 
     /// Fills `out` for a packet that never came, as well as the codec can
-    /// conceal it, and returns the samples written: `out.len()`. After a
-    /// pause the sender left unsent this is comfort noise.
+    /// conceal it, and returns the samples written: `out.len()`, which is
+    /// to be the time lost and whole steps of 2.5 ms. After a pause the
+    /// sender left unsent this is comfort noise.
     pub fn conceal(&mut self, out: &mut [i16]) -> usize {
         let mut scratch = core::mem::take(&mut self.scratch);
         for out in out.chunks_mut(scratch.len().max(1)) {
@@ -220,7 +245,7 @@ impl Decoder {
     }
 
     /// Stands in for a lost packet with the help of the packet after it,
-    /// `next`, and fills `out`, whose length is the time lost. SILK and
+    /// `next`, and fills `out`, as long as for `conceal`. SILK and
     /// hybrid packets may carry low-rate copies of the speech of the
     /// packet before; where `next` has one for the end of the gap it is
     /// decoded, and all else is concealed as by `conceal`. `next` is then
@@ -231,11 +256,10 @@ impl Decoder {
             let toc = frames.toc;
             let each = self.outputs * toc.samples_at(hertz as u32);
             let data = *frames.frames().first()?;
-            // A copy is of whole SILK frames, 10 ms at least, and SILK
-            // must be running already.
+            // A copy is of whole SILK frames, 10 ms at least, and there is
+            // none of a packet that was CELT alone.
             let fits = toc.mode != Mode::Celt
-                && self.last_mode.is_some_and(|mode| mode != Mode::Celt)
-                && !self.last_redundancy
+                && self.packet_mode != Some(Mode::Celt)
                 && data.len() > 1
                 && each <= out.len()
                 && each <= self.outputs * MAX_FRAME
@@ -250,47 +274,12 @@ impl Decoder {
         if !before.is_empty() {
             self.conceal(before);
         }
-        let rate = match (toc.mode, toc.bandwidth) {
-            (Mode::Silk, Bandwidth::Narrow) => silk::Rate::Hz8000,
-            (Mode::Silk, Bandwidth::Medium) => silk::Rate::Hz12000,
-            _ => silk::Rate::Hz16000,
-        };
-        let mut range = RangeDecoder::new(data);
-        let milliseconds = each / self.outputs * 1000 / hertz;
-        if self
-            .silk
-            .recover(&mut range, rate, milliseconds, toc.stereo, out)
-            .is_err()
-        {
-            return before.len() + self.conceal(out);
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let result = self.packet(&[data], &toc, true, each, out, &mut scratch[..each]);
+        self.scratch = scratch;
+        if result.is_err() {
+            self.conceal(out);
         }
-        // CELT starts afresh where the mode changes, as for a packet that
-        // came.
-        if toc.mode == Mode::Hybrid && self.last_mode != Some(Mode::Hybrid) {
-            self.reset_celt();
-        }
-        // The part above 8 kHz has no copy and is concealed.
-        let above = toc.mode == Mode::Hybrid && !self.celt_unheard();
-        if above || self.soft_clip != [0.0; 2] {
-            let mut scratch = core::mem::take(&mut self.scratch);
-            let pcm = &mut scratch[..each];
-            for (value, &sample) in pcm.iter_mut().zip(out.iter()) {
-                *value = f32::from(sample);
-            }
-            if above {
-                let mut high = [0f32; 2 * MAX_FRAME];
-                let samples = (each / self.tick() * 120).min(celt::MAX_FRAME);
-                self.celt().conceal(samples, celt::HYBRID_START, &mut high);
-                for (value, &sample) in pcm.iter_mut().zip(&high) {
-                    *value += sample;
-                }
-            }
-            self.bend_back(pcm);
-            give_out(pcm, out);
-            self.scratch = scratch;
-        }
-        self.last_mode = Some(toc.mode);
-        self.last_redundancy = false;
         self.final_range = 0;
         before.len() + each
     }
@@ -317,12 +306,12 @@ impl Decoder {
 
     /// Bends sound beyond full scale back under it, each channel by
     /// itself.
-    fn bend_back(&mut self, pcm: &mut [f32]) {
+    fn bend_back(&mut self, pcm: &mut [Sound]) {
         if self.outputs == 1 {
             soft_clip(pcm, &mut self.soft_clip[0]);
             return;
         }
-        let mut one = [0f32; MAX_PACKET_MS * 48];
+        let mut one = [ZERO; MAX_PACKET_MS * 48];
         let one = &mut one[..pcm.len() / 2];
         for c in 0..2 {
             for (to, pair) in one.iter_mut().zip(pcm.chunks_exact(2)) {
@@ -337,21 +326,23 @@ impl Decoder {
 
     /// Fills `pcm` for a frame that was lost or not sent, with the mode
     /// that came last. `pcm.len()` is whole 2.5 ms.
-    fn lost(&mut self, pcm: &mut [f32]) {
+    fn lost(&mut self, pcm: &mut [Sound]) {
         let mode = if self.last_redundancy {
             Some(Mode::Celt)
         } else {
             self.last_mode
         };
         let Some(mode) = mode else {
-            pcm.fill(0.0);
+            pcm.fill(ZERO);
             return;
         };
         let tick = self.tick();
-        // In pieces of at most 20 ms; SILK conceals whole tens only.
+        // In pieces no longer than the last packet's frames and 20 ms; SILK
+        // conceals whole tens only.
+        let longest = self.packet_ticks.min(8) * tick;
         let mut at = 0;
         while at < pcm.len() {
-            let mut size = (pcm.len() - at).min(8 * tick);
+            let mut size = (pcm.len() - at).min(longest);
             if size < 8 * tick {
                 if size > 4 * tick {
                     size = 4 * tick;
@@ -360,17 +351,17 @@ impl Decoder {
                 }
             }
             let piece = &mut pcm[at..at + size];
-            piece.fill(0.0);
+            piece.fill(ZERO);
             if mode != Mode::Celt {
-                let mut speech = [0i16; 2 * MAX_FRAME];
+                let mut speech = [0i16; 2 * MAX_PIECE];
                 let milliseconds = (size / self.outputs * 1000 / self.output.hertz()).max(10);
                 self.silk.conceal(milliseconds, &mut speech);
                 for (value, &sample) in piece.iter_mut().zip(&speech) {
-                    *value = f32::from(sample);
+                    *value = from_i16(sample);
                 }
             }
             if mode == Mode::Celt || (mode == Mode::Hybrid && !self.celt_unheard()) {
-                let mut above = [0f32; 2 * MAX_FRAME];
+                let mut above = [ZERO; 2 * MAX_PIECE];
                 let samples = (size / tick * 120).min(celt::MAX_FRAME);
                 let start = if mode == Mode::Hybrid {
                     celt::HYBRID_START
@@ -379,7 +370,7 @@ impl Decoder {
                 };
                 self.celt().conceal(samples, start, &mut above);
                 for (value, &sample) in piece.iter_mut().zip(&above) {
-                    *value += sample;
+                    *value = add(*value, sample);
                 }
             }
             at += size;
@@ -391,13 +382,16 @@ impl Decoder {
 
     /// Decodes one frame of a packet. A plain SILK frame goes straight
     /// into `out` and the answer is false; any other goes into `pcm`, in
-    /// floating point in the scale of 16 bits, and the answer is true.
+    /// the scale of 16 bits and not yet rounded, and the answer is true.
+    /// With `recover` the frame's copies of the SILK frames before it are
+    /// decoded in its place, and what has no copy is concealed.
     fn frame(
         &mut self,
         data: &[u8],
         toc: &Toc,
+        recover: bool,
         out: &mut [i16],
-        pcm: &mut [f32],
+        pcm: &mut [Sound],
     ) -> Result<bool, DecodeError> {
         let hertz = self.output.hertz();
         let tick = self.tick();
@@ -419,7 +413,7 @@ impl Decoder {
             }
             None => false,
         };
-        let mut carried = [0f32; MAX_FRAME / 6];
+        let mut carried = [ZERO; MAX_FRAME / 6];
         let carried_size = size.min(2 * tick);
         if transition && mode == Mode::Celt {
             self.lost(&mut carried[..carried_size]);
@@ -436,9 +430,20 @@ impl Decoder {
                 _ => silk::Rate::Hz16000,
             };
             let milliseconds = (size / self.outputs * 1000 / hertz).max(10);
-            self.silk
-                .decode(&mut range, rate, milliseconds, toc.stereo, out)
-                .map_err(|_| DecodeError::BadPacket)?;
+            let decode = if recover {
+                silk::Decoder::recover
+            } else {
+                silk::Decoder::decode
+            };
+            decode(
+                &mut self.silk,
+                &mut range,
+                rate,
+                milliseconds,
+                toc.stereo,
+                out,
+            )
+            .map_err(|_| DecodeError::BadPacket)?;
         }
 
         // A short CELT frame at the end of the bytes smooths a change of
@@ -448,6 +453,7 @@ impl Decoder {
         let mut extra: &[u8] = &[];
         let hybrid = mode == Mode::Hybrid;
         if mode != Mode::Celt
+            && !recover
             && range.tell() as usize + 17 + 20 * usize::from(hybrid) <= 8 * data.len()
         {
             redundancy = !hybrid || range.decode_bit_logp(12);
@@ -482,7 +488,7 @@ impl Decoder {
             self.last_redundancy = false;
             return Ok(false);
         }
-        pcm.fill(0.0);
+        pcm.fill(ZERO);
         if transition && mode != Mode::Celt {
             self.lost(&mut carried[..carried_size]);
         }
@@ -495,7 +501,7 @@ impl Decoder {
         };
 
         // The extra frame, 5 ms, when it leads from CELT into this frame.
-        let mut extra_pcm = [0f32; MAX_FRAME / 6];
+        let mut extra_pcm = [ZERO; MAX_FRAME / 6];
         let mut extra_range = 0;
         if redundancy && celt_to_silk {
             let mut extra_decoder = RangeDecoder::new(extra);
@@ -521,6 +527,12 @@ impl Decoder {
         }
         if hybrid && self.celt_unheard() {
             // Nothing of it would be heard.
+        } else if hybrid && recover {
+            // The part above 8 kHz has no copy.
+            let samples = usize::from(toc.frame_samples);
+            let celt = self.celt();
+            celt.set_end(end_band);
+            celt.conceal(samples, celt::HYBRID_START, pcm);
         } else if mode != Mode::Silk {
             let start = if hybrid { celt::HYBRID_START } else { 0 };
             self.celt()
@@ -546,7 +558,7 @@ impl Decoder {
         }
         if mode != Mode::Celt {
             for (value, &speech) in pcm.iter_mut().zip(out.iter()) {
-                *value += f32::from(speech);
+                *value = add(*value, from_i16(speech));
             }
         }
 
@@ -566,8 +578,8 @@ impl Decoder {
             extra_range = celt.final_range();
             if size >= tick {
                 let (_, tail) = pcm.split_at_mut(size - tick);
-                let from: [f32; MAX_FRAME / 4] =
-                    core::array::from_fn(|at| tail.get(at).copied().unwrap_or(0.0));
+                let from: [Sound; MAX_FRAME / 4] =
+                    core::array::from_fn(|at| tail.get(at).copied().unwrap_or(ZERO));
                 fade(
                     &from[..tick],
                     &extra_pcm[tick..2 * tick],
@@ -583,7 +595,8 @@ impl Decoder {
             && size >= 2 * tick
         {
             pcm[..tick].copy_from_slice(&extra_pcm[..tick]);
-            let to: [f32; MAX_FRAME / 4] = core::array::from_fn(|at| pcm[tick + at.min(tick - 1)]);
+            let to: [Sound; MAX_FRAME / 4] =
+                core::array::from_fn(|at| pcm[tick + at.min(tick - 1)]);
             fade(
                 &extra_pcm[tick..2 * tick],
                 &to[..tick],
@@ -595,7 +608,7 @@ impl Decoder {
         if transition {
             if size >= 2 * tick {
                 pcm[..tick].copy_from_slice(&carried[..tick]);
-                let to: [f32; MAX_FRAME / 4] =
+                let to: [Sound; MAX_FRAME / 4] =
                     core::array::from_fn(|at| pcm[tick + at.min(tick - 1)]);
                 fade(
                     &carried[tick..2 * tick],
@@ -605,7 +618,7 @@ impl Decoder {
                     self.outputs,
                 );
             } else {
-                let to: [f32; MAX_FRAME / 4] = core::array::from_fn(|at| pcm[at.min(tick - 1)]);
+                let to: [Sound; MAX_FRAME / 4] = core::array::from_fn(|at| pcm[at.min(tick - 1)]);
                 fade(
                     &carried[..tick],
                     &to[..tick],
@@ -625,53 +638,52 @@ impl Decoder {
 
 /// Crosses from `from` to `to` over their length, along the square of
 /// CELT's window; the samples are of `channels` in turn.
-fn fade(from: &[f32], to: &[f32], out: &mut [f32], hertz: usize, channels: usize) {
+fn fade(from: &[Sound], to: &[Sound], out: &mut [Sound], hertz: usize, channels: usize) {
     let step = 48_000 / hertz;
     for (at, ((out, &a), &b)) in out.iter_mut().zip(from).zip(to).enumerate() {
         let window = celt::window(at / channels * step);
-        let weight = window * window;
-        *out = weight * b + (1.0 - weight) * a;
+        let weight = mul(window, window);
+        *out = mul2(b, weight, a, ONE - weight);
     }
 }
 
 /// Bends sound beyond full scale back under it: from the zero crossing
 /// before a peak to the one after it, each sample `x` (full scale is 1)
-/// becomes `x + a x^2`, with `a` such that the peak just reaches 1. `bend`
-/// carries `a` from one packet's end into the next. `pcm` is in the scale
+/// becomes `x + a x^2`, with `a` such that the peak just reaches 1.
+/// `carried` takes `a` from one packet's end into the next. `pcm` is in the scale
 /// of 16 bits.
-fn soft_clip(pcm: &mut [f32], bend: &mut f32) {
-    const SCALE: f32 = 1.0 / 32_768.0;
+fn soft_clip(pcm: &mut [Sound], carried: &mut Weight) {
     let n = pcm.len();
     if n == 0 {
         return;
     }
     for value in pcm.iter_mut() {
-        *value = (*value * SCALE).clamp(-2.0, 2.0);
+        *value = to_unit(*value);
     }
     let x = &mut *pcm;
     // What the last packet began goes on until the next zero crossing.
-    let mut a = *bend;
+    let mut a = *carried;
     for value in x.iter_mut() {
-        if *value * a >= 0.0 {
+        if same_side(*value, a) {
             break;
         }
-        *value += a * *value * *value;
+        *value = bend(*value, a);
     }
     let first = x[0];
     let mut current = 0;
     loop {
-        let Some(over) = (current..n).find(|&at| x[at] > 1.0 || x[at] < -1.0) else {
-            a = 0.0;
+        let Some(over) = (current..n).find(|&at| x[at] > FULL || x[at] < -FULL) else {
+            a = ZERO;
             break;
         };
         let mut peak_at = over;
         let mut peak = x[over].abs();
         let mut start = over;
-        while start > 0 && x[over] * x[start - 1] >= 0.0 {
+        while start > 0 && same_side(x[over], x[start - 1]) {
             start -= 1;
         }
         let mut end = over;
-        while end < n && x[over] * x[end] >= 0.0 {
+        while end < n && same_side(x[over], x[end]) {
             if x[end].abs() > peak {
                 peak = x[end].abs();
                 peak_at = end;
@@ -679,23 +691,22 @@ fn soft_clip(pcm: &mut [f32], bend: &mut f32) {
             end += 1;
         }
         // The peak lies before the packet's first zero crossing.
-        let from_the_start = start == 0 && x[over] * x[0] >= 0.0;
-        a = (peak - 1.0) / (peak * peak);
-        a += a * 2.4e-7;
-        if x[over] > 0.0 {
+        let from_the_start = start == 0 && same_side(x[over], x[0]);
+        a = bend_for(peak);
+        if x[over] > ZERO {
             a = -a;
         }
         for value in &mut x[start..end] {
-            *value += a * *value * *value;
+            *value = bend(*value, a);
         }
         if from_the_start && peak_at >= 2 {
             // A ramp from the first sample to the peak, so that the packet
             // does not start with a step.
             let mut offset = first - x[0];
-            let step = offset / peak_at as f32;
+            let step = part(offset, peak_at);
             for value in &mut x[current..peak_at] {
                 offset -= step;
-                *value = (*value + offset).clamp(-1.0, 1.0);
+                *value = (*value + offset).clamp(-FULL, FULL);
             }
         }
         current = end;
@@ -703,15 +714,15 @@ fn soft_clip(pcm: &mut [f32], bend: &mut f32) {
             break;
         }
     }
-    *bend = a;
+    *carried = a;
     for value in pcm.iter_mut() {
-        *value *= 32_768.0;
+        *value = from_unit(*value);
     }
 }
 
 /// Samples in the scale of 16 bits, rounded and cut to 16 bits.
-fn give_out(pcm: &[f32], out: &mut [i16]) {
+fn give_out(pcm: &[Sound], out: &mut [i16]) {
     for (out, &value) in out.iter_mut().zip(pcm) {
-        *out = value.clamp(-32_768.0, 32_767.0).round_ties_even() as i16;
+        *out = to_i16(value);
     }
 }

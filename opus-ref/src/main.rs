@@ -160,15 +160,17 @@ const RATES: [u32; 5] = [48_000, 24_000, 16_000, 12_000, 8_000];
 /// Every decoder on the 12 vectors, at five output rates, mono and stereo,
 /// as libopus's `run_vectors.sh` does: 120 runs each. A run passes when
 /// `opus_compare` accepts the output against the vector's reference decode
-/// of RFC 8251, either of its two.
+/// of RFC 8251, either of its two. `ONLY` keeps the decoders whose names
+/// start with it.
 fn conformance() {
+    let only = std::env::var("ONLY").unwrap_or_default();
     println!("## Conformance: the 12 test vectors, 5 rates, mono and stereo (120 runs)\n");
     println!("| Decoder | Passed | Lowest quality of a pass | Refused packets | Panics | Final range differs |");
     println!("|---|---|---|---|---|---|");
     let pcm_file = scratch("out.pcm");
     // The control: libopus's own decoder through the same runs. Anything
     // but all passed would be a fault of the rig.
-    {
+    if "libopus".starts_with(&only) {
         let (mut passed, mut runs) = (0, 0);
         let mut lowest = f64::MAX;
         let decoded_file = scratch("control.pcm");
@@ -208,6 +210,9 @@ fn conformance() {
         println!("| libopus (the control) | {passed} of {runs} | {lowest:.1} % | 0 | 0 | - |");
     }
     for (name, make) in codecs::decoders() {
+        if !name.starts_with(&only) {
+            continue;
+        }
         let (mut passed, mut runs) = (0, 0);
         let mut lowest = f64::MAX;
         let (mut errors, mut panics) = (0, 0);

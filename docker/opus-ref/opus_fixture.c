@@ -3,18 +3,22 @@
  * Not part of the codec; built and run in the rig's image only:
  *
  *   opus_fixture MODE BAND CHANNELS MS BITRATE SEED SECONDS OUT [LOSS
- *       [OUTS [FLIP]]] > fixture.txt
+ *       [OUTS [FLIP [OPPOSED [GAP]]]]] > fixture.txt
  *
  * A speech-like signal of our own making at 48 kHz, one or two CHANNELS,
  * is coded by libopus forced to MODE (silk, hybrid, celt, or mix: each in
- * turn, 0.4 s at a time) with the audio band BAND (nb, mb, wb, swb, fb) in
+ * turn, 0.4 s at a time) with the audio band BAND (nb, mb, wb, swb, fb,
+ * or turn: nb, mb and wb in turn, 0.4 s at a time) in
  * frames of MS (2.5, 5, 10, 20, 40, 60), and decoded by libopus to one
  * channel at OUT (8000 to 48000). LOSS is the share of packets, in
  * percent, the decoder does not get. OUTS 2 has libopus decode to two
  * channels, the samples then left and right in turn, and the first line
  * ends with " 2". FLIP 1 has the encoder code one channel and two in
- * turn, 0.4 s at a time. The first line names the fixture;
- * then one line for each packet:
+ * turn, 0.4 s at a time. OPPOSED 1 has the right channel be the left turned
+ * upside down, with a little of its own, so that the encoder codes bands
+ * as one shape with the second channel inverted. GAP N loses N packets at
+ * a time, which the decoder conceals in one call; the last of them makes
+ * the one line. The first line names the fixture; then one line for each packet:
  *
  *   HEX FINAL_RANGE SAMPLES PCM
  *
@@ -98,6 +102,9 @@ int main(int argc, char **argv) {
      * with "+". */
     int outs = argc > 10 ? atoi(argv[10]) : 1;
     int flip = argc > 11 ? atoi(argv[11]) : 0;
+    int opposed = argc > 12 ? atoi(argv[12]) : 0;
+    int gap = argc > 13 ? atoi(argv[13]) : 1, missing = 0;
+    int turn_bands = !strcmp(band_name, "turn");
     int recover = loss < 0, waiting = 0;
     if (recover) loss = -loss;
     int mix = !strcmp(mode_name, "mix");
@@ -134,7 +141,7 @@ int main(int argc, char **argv) {
         voice[k].f2hz = voice[k].f2to = 1300;
     }
     opus_int16 *pcm = malloc(sizeof(opus_int16) * frame * channels);
-    opus_int16 *out = malloc(sizeof(opus_int16) * out_frame * outs);
+    opus_int16 *out = malloc(sizeof(opus_int16) * out_frame * outs * gap);
     unsigned char packet[1500];
     int packets = (int)(seconds * 1000 / ms);
     for (int n = 0; n < packets; n++) {
@@ -147,14 +154,21 @@ int main(int argc, char **argv) {
             opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(bands[turn]));
             opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(bands[turn]));
         }
+        if (turn_bands && n % (int)(400 / ms) == 0) {
+            int turn = OPUS_BANDWIDTH_NARROWBAND + (n / (int)(400 / ms)) % 3;
+            opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(turn));
+            opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(turn));
+        }
         if (flip && n % (int)(400 / ms) == 0)
             opus_encoder_ctl(enc, OPUS_SET_FORCE_CHANNELS((n / (int)(400 / ms)) % 2 ? 2 : 1));
         for (int i = 0; i < frame; i++) {
             double left = speak(&voice[0], 48000);
             if (channels == 2) {
                 double right = speak(&voice[1], 48000);
-                pcm[2 * i] = (opus_int16)lrint(0.7 * left + 0.3 * right);
-                pcm[2 * i + 1] = (opus_int16)lrint(0.3 * left + 0.7 * right);
+                double other = opposed ? -0.9 * left + 0.1 * right : 0.3 * left + 0.7 * right;
+                if (!opposed) left = 0.7 * left + 0.3 * right;
+                pcm[2 * i] = (opus_int16)lrint(left);
+                pcm[2 * i + 1] = (opus_int16)lrint(other);
             } else {
                 pcm[i] = (opus_int16)lrint(left);
             }
@@ -163,7 +177,7 @@ int main(int argc, char **argv) {
         if (length < 0) return 4;
         opus_uint32 enc_range, dec_range;
         opus_encoder_ctl(enc, OPUS_GET_FINAL_RANGE(&enc_range));
-        int lost = n > 4 && uniform() * 100 < loss;
+        int lost = missing > 0 || (n > 4 && uniform() * 100 < loss);
         if (waiting) {
             int samples = lost ? opus_decode(dec, NULL, 0, out, out_frame, 0)
                                : opus_decode(dec, packet, length, out, out_frame, 1);
@@ -178,7 +192,10 @@ int main(int argc, char **argv) {
             waiting = 1;
             continue;
         }
-        int samples = opus_decode(dec, lost ? NULL : packet, lost ? 0 : length, out, out_frame, 0);
+        if (lost && ++missing < gap) continue;
+        int samples = opus_decode(dec, lost ? NULL : packet, lost ? 0 : length, out,
+                                  lost ? out_frame * gap : out_frame, 0);
+        missing = 0;
         if (samples < 0) return 5;
         opus_decoder_ctl(dec, OPUS_GET_FINAL_RANGE(&dec_range));
         if (!lost && length > 1 && enc_range != dec_range) return 6;

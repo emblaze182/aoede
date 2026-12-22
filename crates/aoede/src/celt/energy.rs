@@ -7,23 +7,24 @@
 
 use super::tables as t;
 use super::BANDS;
+use crate::num::{bound, energy, fine_step, last_step, mul, steps, weight, Energy, Weight, ZERO};
 use crate::range::RangeDecoder;
 
 /// How much of the last frame's energy predicts this frame's, and how
 /// much of a band's step carries to the band above, by frame size.
-const FROM_LAST: [f32; 4] = [
-    29_440.0 / 32_768.0,
-    26_112.0 / 32_768.0,
-    21_248.0 / 32_768.0,
-    16_384.0 / 32_768.0,
+const FROM_LAST: [Weight; 4] = [
+    weight(29_440.0 / 32_768.0),
+    weight(26_112.0 / 32_768.0),
+    weight(21_248.0 / 32_768.0),
+    weight(16_384.0 / 32_768.0),
 ];
-const FROM_BELOW: [f32; 4] = [
-    30_147.0 / 32_768.0,
-    22_282.0 / 32_768.0,
-    12_124.0 / 32_768.0,
-    6_554.0 / 32_768.0,
+const FROM_BELOW: [Weight; 4] = [
+    weight(30_147.0 / 32_768.0),
+    weight(22_282.0 / 32_768.0),
+    weight(12_124.0 / 32_768.0),
+    weight(6_554.0 / 32_768.0),
 ];
-const FROM_BELOW_INTRA: f32 = 4_915.0 / 32_768.0;
+const FROM_BELOW_INTRA: Weight = weight(4_915.0 / 32_768.0);
 /// The most fine bits a band's energy gets.
 pub(crate) const MAX_FINE_BITS: i32 = 8;
 
@@ -61,26 +62,26 @@ fn laplace(range: &mut RangeDecoder<'_>, zero: u32, decay: u32) -> i32 {
     value
 }
 
-/// The coarse energies of bands `start..end`, into `energy`, which holds
+/// The coarse energies of bands `start..end`, into `energies`, which holds
 /// the last frame's on entry: 21 for the first channel, then 21 for the
 /// second.
 pub(crate) fn coarse(
     range: &mut RangeDecoder<'_>,
     start: usize,
     end: usize,
-    energy: &mut [f32; 2 * BANDS],
+    energies: &mut [Energy; 2 * BANDS],
     intra: bool,
     channels: usize,
     lm: usize,
 ) {
     let model = &t::ENERGY_MODEL[(2 * lm + usize::from(intra)) * 42..][..42];
     let (from_last, from_below) = if intra {
-        (0.0, FROM_BELOW_INTRA)
+        (ZERO, FROM_BELOW_INTRA)
     } else {
         (FROM_LAST[lm], FROM_BELOW[lm])
     };
     let budget = 8 * range.len() as i32;
-    let mut carried = [0f32; 2];
+    let mut carried = [ZERO; 2];
     for band in start..end {
         for channel in 0..channels {
             let left = budget - range.tell() as i32;
@@ -98,11 +99,12 @@ pub(crate) fn coarse(
                 -i32::from(range.decode_bit_logp(1))
             } else {
                 -1
-            } as f32;
-            let value = &mut energy[band + channel * BANDS];
-            *value = value.max(-9.0);
-            *value = from_last * *value + carried[channel] + step;
-            carried[channel] = carried[channel] + step - from_below * step;
+            };
+            let step = steps(step);
+            let value = &mut energies[band + channel * BANDS];
+            let last = mul((*value).max(const { energy(-9.0) }), from_last);
+            *value = bound(bound(last + carried[channel]) + step);
+            carried[channel] = bound(bound(carried[channel] + step) - mul(step, from_below));
         }
     }
 }
@@ -112,7 +114,7 @@ pub(crate) fn fine(
     range: &mut RangeDecoder<'_>,
     start: usize,
     end: usize,
-    energy: &mut [f32; 2 * BANDS],
+    energies: &mut [Energy; 2 * BANDS],
     bits: &[i32; BANDS],
     channels: usize,
 ) {
@@ -121,9 +123,9 @@ pub(crate) fn fine(
             continue;
         }
         for channel in 0..channels {
-            let code = range.decode_bits(bits[band] as u32) as f32;
-            let offset = (code + 0.5) * (1 << (14 - bits[band])) as f32 * (1.0 / 16_384.0) - 0.5;
-            energy[band + channel * BANDS] += offset;
+            let code = range.decode_bits(bits[band] as u32);
+            let value = &mut energies[band + channel * BANDS];
+            *value = bound(*value + fine_step(code, bits[band]));
         }
     }
 }
@@ -135,7 +137,7 @@ pub(crate) fn finalise(
     range: &mut RangeDecoder<'_>,
     start: usize,
     end: usize,
-    energy: &mut [f32; 2 * BANDS],
+    energies: &mut [Energy; 2 * BANDS],
     bits: &[i32; BANDS],
     priority: &[bool; BANDS],
     mut left: i32,
@@ -150,9 +152,9 @@ pub(crate) fn finalise(
                 continue;
             }
             for channel in 0..channels {
-                let code = range.decode_bits(1) as f32;
-                let offset = (code - 0.5) * (1 << (14 - bits[band] - 1)) as f32 * (1.0 / 16_384.0);
-                energy[band + channel * BANDS] += offset;
+                let code = range.decode_bits(1);
+                let value = &mut energies[band + channel * BANDS];
+                *value = bound(*value + last_step(code, bits[band]));
                 left -= 1;
             }
         }

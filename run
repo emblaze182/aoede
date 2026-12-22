@@ -18,19 +18,22 @@ in_docker() {
 }
 
 case "${1:-help}" in
-  test)    in_docker cargo test --workspace --all-features ;;
-  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
+  test)
+    # Both arithmetics: floating point, and whole numbers (`fixed`).
+    in_docker sh -c 'cargo test --workspace && cargo test --workspace --all-features' ;;
+  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
   fmt)     docker compose run --rm edit cargo fmt --all ;;
   fetch)   fetch ;;
   fuzz)
     # Coverage-guided: ./run fuzz [seconds]. The decoder starts from packets
     # libopus made. The corpus and findings stay in the fuzz-out volume, at
     # fuzz/artifacts/ in the container.
-    seconds="${2:-60}"
+    # FIXED=1 fuzzes the codec in whole numbers, with overflow checks.
+    seconds="${2:-60}"; fixed=${FIXED:+--features fixed}; folder=/target/fuzz${FIXED:+-fixed}
     docker compose build -q fuzz
     docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
     docker compose run --rm fuzz sh -c "mkdir -p fuzz/artifacts/corpus/opus fuzz/artifacts/opus && \
-      cargo fuzz run --fuzz-dir fuzz --target-dir /target/fuzz opus \
+      cargo fuzz run $fixed --fuzz-dir fuzz --target-dir $folder opus \
         fuzz/artifacts/corpus/opus fuzz/seeds/opus -- \
         -max_total_time=$seconds -artifact_prefix=fuzz/artifacts/opus/" ;;
   opus-ref)
@@ -39,11 +42,13 @@ case "${1:-help}" in
     # Its own image, with libopus and the conformance vectors; its own
     # crates and lock file. The image is built on first use, which
     # downloads libopus and the vectors.
+    # FIXED=1 takes our codec in whole numbers; ONLY=ours leaves the others out.
     shift
+    fixed=${FIXED:+--features fixed}; folder=/target${FIXED:+/fixed}
     docker compose build -q opus-ref
     docker compose run --rm opus-ref-net cargo fetch --locked --manifest-path opus-ref/Cargo.toml
-    docker compose run --rm -e CARGO_TARGET_DIR=/target -e ONLY -e OURS_ASK -e OURS_PAUSES_UNSENT -e OURS_COPIES -e PACKET_MS opus-ref sh -c \
-      'cargo build --release --locked -q --manifest-path opus-ref/Cargo.toml && /target/release/opus-ref "$@"' opus-ref "$@" ;;
+    docker compose run --rm -e CARGO_TARGET_DIR="$folder" -e ONLY -e OURS_ASK -e OURS_PAUSES_UNSENT -e OURS_COPIES -e PACKET_MS opus-ref sh -c \
+      'cargo build --release --locked -q --manifest-path opus-ref/Cargo.toml '"$fixed"' && "$CARGO_TARGET_DIR/release/opus-ref" "$@"' opus-ref "$@" ;;
   opus-profile)
     # Where a codec's time goes: ./run opus-profile
     # decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC]
@@ -57,6 +62,10 @@ case "${1:-help}" in
        perf record -q -F 2000 -o p.data /target/release/opus-ref "spin-$1" "$2" "$3" 2>/dev/null && \
        perf report -i p.data --no-children --percent-limit 1.5 --stdio 2>/dev/null | grep -v "^#" | grep -v "^$" | head -40' \
       opus-profile "$what" "$codec" "$seconds" ;;
+  arm)
+    # The codec in whole numbers on 32-bit ARM without floating point:
+    # ./run arm [check|test|count [FUNCTIONS]|all].
+    in_docker sh docker/arm/arm.sh "${2:-all}" "${3:-0}" ;;
   check)   "$0" lint && "$0" test ;;
   shell)   in_docker bash ;;
   *)
@@ -64,17 +73,23 @@ case "${1:-help}" in
 Usage: ./run <command>
 
   test     Run all saved tests
+  arm [check|test|count [N]|all]
+           The build without floating point on 32-bit ARM: that it calls no
+           floating-point routine; the tests on an emulated Cortex-A9; the
+           instructions each frame takes, and the N functions behind them
   lint     Check formatting, common mistakes, and dependencies against the
            RustSec advisories, allowed sources and licences (cargo-deny)
   fmt      Format the code (the only command that may change the project)
   fetch    Download crates and the advisory database. Runs by itself when
            Cargo.lock has changed; run it by hand for fresh advisories
   fuzz [SECONDS]
-           Fuzz the decoder, starting from packets libopus made
+           Fuzz the decoder, starting from packets libopus made; FIXED=1
+           the one in whole numbers
   opus-ref [conformance|speed|speed-by-vector|speech-decode|encode|streams [N]|mutate [N]|all [N]]
            Measure this codec and other Rust Opus codecs against libopus
            and the conformance vectors; streams: 1 to N calls in turn,
-           as a server has them
+           as a server has them. FIXED=1 takes this codec in whole numbers,
+           ONLY=ours leaves the others out
   opus-profile decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC] [SECONDS]
            Where a codec's time goes (perf)
   check    Run lint and test

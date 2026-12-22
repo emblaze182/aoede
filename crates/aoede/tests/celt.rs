@@ -4,8 +4,8 @@
 //!
 //! For every packet our range decoder must end as the reference's did,
 //! which shows that every bit was read as the encoder wrote it. CELT's
-//! sound is floating point and not fixed to the bit by the format, so the
-//! samples are compared within rounding.
+//! sound is not fixed to the bit by the format, so the samples are
+//! compared within rounding.
 
 use aoede::silk::Output;
 use aoede::Decoder;
@@ -139,6 +139,13 @@ fn all_within(allowed: i32, fixtures: &[(&str, &str, usize)]) {
     }
 }
 
+/// How far a sample made up for a lost packet may lie from the
+/// reference's. The predictor behind it is found in 32-bit floating point
+/// by the reference, whose rounding ours shares in part. Whole numbers do
+/// not: they come out where 64-bit floating point does, a little further
+/// from the reference.
+const WORST_MADE_UP: i32 = if cfg!(feature = "fixed") { 30 } else { 20 };
+
 macro_rules! fixture {
     ($name:literal, $packets:expr) => {
         (
@@ -232,9 +239,6 @@ fn lost_celt_packets_are_concealed() {
     }
 }
 
-/// SILK and hybrid frames of two coded channels, of which the mid is given
-/// out. SILK's part is fixed to the bit, so SILK alone must not differ at
-/// all.
 /// A lost packet stood in for from the next packet's low-rate copy. The
 /// speech below 8 kHz is the copy's; what a hybrid frame holds above it
 /// has no copy and is concealed, which is held to the measure of the
@@ -274,6 +278,9 @@ fn lost_packets_are_recovered_from_the_copy_in_the_next() {
     }
 }
 
+/// SILK and hybrid frames of two coded channels, of which the mid is given
+/// out. SILK's part is fixed to the bit, so SILK alone must not differ at
+/// all.
 #[test]
 fn frames_of_two_channels_in_silk_and_hybrid_are_decoded() {
     all_within(
@@ -344,6 +351,44 @@ fn two_channels_are_given_out_in_every_mode() {
     }
 }
 
+/// Gaps longer than a frame, concealed in one call: the sound is made up
+/// in pieces of the frames' own length. And copies taken from the packet
+/// after a change of SILK's bandwidth, which libopus smooths with an extra
+/// CELT frame that says nothing about the next packet's mode. SILK's
+/// part of both is exact.
+#[test]
+fn gaps_of_several_frames_and_changes_of_band_are_followed() {
+    all_within(
+        4,
+        &[
+            fixture!("silk-wb-10-gaps-to-16", 177),
+            fixture!("silk-turn-20-recover-to-16", 150),
+        ],
+    );
+}
+
+/// One coded channel given out as two: the noise that stands in for the
+/// upper bands of a lost packet is each channel's own.
+#[test]
+fn each_channel_given_out_has_noise_of_its_own() {
+    all_within(2, &[fixture!("hybrid-fb-20-one-loss-to-24-two", 50)]);
+}
+
+/// The right channel the left turned upside down: the encoder then codes
+/// bands as one shape and says that the second channel is inverted. A
+/// decoder of two channels must turn it; only one that mixes them into one
+/// must not, where the two would cancel (RFC 8251, section 10).
+#[test]
+fn a_channel_that_opposes_the_other_keeps_its_sign() {
+    all_within(
+        1,
+        &[
+            fixture!("celt-fb-20-opposed-to-16-two", 50),
+            fixture!("hybrid-fb-20-opposed-to-24-two", 50),
+        ],
+    );
+}
+
 #[test]
 fn lost_packets_are_made_up_in_two_channels() {
     for (name, fixture) in [
@@ -373,6 +418,6 @@ fn lost_packets_are_made_up_in_two_channels() {
         let outcome = replay(fixture);
         println!("{name}: {outcome:?}");
         assert!(outcome.lost_db < -60.0, "{name}: {outcome:?}");
-        assert!(outcome.worst <= 20, "{name}: {outcome:?}");
+        assert!(outcome.worst <= WORST_MADE_UP, "{name}: {outcome:?}");
     }
 }

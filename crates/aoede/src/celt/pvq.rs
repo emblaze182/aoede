@@ -50,7 +50,7 @@ pub(crate) fn skip(range: &mut RangeDecoder<'_>, n: usize, k: usize) {
 
 /// Reads the placing of `k` pulses on the samples of `out`, and returns
 /// the sum of their squares.
-pub(crate) fn decode(range: &mut RangeDecoder<'_>, out: &mut [i32], k: usize) -> f32 {
+pub(crate) fn decode(range: &mut RangeDecoder<'_>, out: &mut [i32], k: usize) -> i32 {
     let mut n = out.len();
     let mut k = k;
     let mut index = range.decode_uint(u(n, k).wrapping_add(u(n, k + 1)));
@@ -140,7 +140,7 @@ pub(crate) fn decode(range: &mut RangeDecoder<'_>, out: &mut [i32], k: usize) ->
     place(if negative { -value } else { value }, &mut at);
     let value = k as i32;
     place(if index > 0 { -value } else { value }, &mut at);
-    energy as f32
+    energy
 }
 
 #[cfg(test)]

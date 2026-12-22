@@ -1,11 +1,17 @@
 //! aoede: an Opus codec written from scratch in Rust (RFC 6716, updated
 //! by RFC 8251).
 //!
-//! It supports the whole of Opus and is optimised for speech at 8 and
-//! 16 kHz. It is
-//! measured against libopus and the fastest Rust codec that exists on the
-//! reference rig (`./run opus-ref`); the aim is the same or better result
-//! at less CPU.
+//! It decodes the whole of Opus, encodes speech, and is optimised for
+//! speech at 8 and 16 kHz. It is measured against libopus and the fastest
+//! Rust codec that exists on the reference rig (`./run opus-ref`); the aim
+//! is the same or better result at less CPU.
+//!
+//! **Without floating point.** With the feature `fixed` the whole codec,
+//! decoder and encoder, works in whole numbers of 32 and 64 bits, for a
+//! processor without a floating-point unit, and needs nothing of the
+//! standard library but an allocator. The interface is the same. The
+//! algorithms exist once: only the arithmetic beneath them has two
+//! versions (`num`, CELT's concealment and the encoder's analysis).
 //!
 //! Built so far:
 //!
@@ -13,7 +19,7 @@
 //! - `range`: the range decoder every part of Opus reads through (4.1).
 //! - `range_encoder`: its counterpart, the first part of the encoder.
 //!
-//! - `silk`: the SILK decoder for one channel (4.2), at any of SILK's
+//! - `silk`: the SILK decoder for one and two channels (4.2), at any of SILK's
 //!   rates and given out at 8 to 48 kHz, with concealment of lost packets
 //!   and comfort noise in pauses, whose output is the reference decoder's
 //!   sample for sample.
@@ -32,10 +38,17 @@
 //! No code here is copied from another implementation; see `NOTICE`.
 
 #![forbid(unsafe_code)]
+// Whole numbers need nothing of the standard library but an allocator.
+#![cfg_attr(all(feature = "fixed", not(test)), no_std)]
+
+extern crate alloc;
 
 pub mod celt;
 pub mod decoder;
 pub mod encoder;
+#[cfg_attr(feature = "fixed", path = "num/fixed.rs")]
+#[cfg_attr(not(feature = "fixed"), path = "num/float.rs")]
+mod num;
 pub mod packet;
 pub mod range;
 pub mod range_encoder;

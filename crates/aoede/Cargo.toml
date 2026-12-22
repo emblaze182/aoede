@@ -1,6 +1,6 @@
 [package]
 name = "aoede"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -8,3 +8,9 @@ publish.workspace = true
 description = "An Opus codec written from scratch in Rust (RFC 6716, RFC 8251), optimised for speech at 8 and 16 kHz"
 
 [dependencies]
+
+[features]
+# The whole codec in whole numbers, for a processor without floating
+# point, and without the standard library: it needs an allocator only. The
+# interface is the same.
+fixed = []

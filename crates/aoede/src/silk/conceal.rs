@@ -116,15 +116,13 @@ impl Channel {
     pub(crate) fn lost(&mut self, band: &Band, subframes: usize, frame: &mut [i16]) {
         self.set_up(band, frame.len());
         let lag = self.conceal(band, subframes, frame);
-        self.lost += 1;
+        self.lost = self.lost.saturating_add(1);
         let (memory, length) = (20 * band.khz, frame.len());
         self.history.copy_within(length..memory, 0);
         self.history[memory - length..memory].copy_from_slice(frame);
         self.comfort_noise(band, subframes, None, frame);
         self.join(frame);
         self.last_lag = lag;
-        // A gain is no longer held to what came before the gap.
-        self.last_gain_index = 10;
     }
 
     /// Starts concealment's state afresh when the rate has changed.

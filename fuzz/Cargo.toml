@@ -13,6 +13,10 @@ cargo-fuzz = true
 
 [workspace]
 
+[features]
+# The codec in whole numbers: `FIXED=1 ./run fuzz`.
+fixed = ["aoede/fixed"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 aoede = { path = "../crates/aoede" }

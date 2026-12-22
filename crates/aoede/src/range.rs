@@ -16,15 +16,15 @@
 //! never fails here, it only sets `error` when a value cannot be what an
 //! encoder wrote. All arithmetic is on 32 bits and the same on every CPU.
 
-/// Bits taken in at a time.
 use core::hint::select_unpredictable;
 
+/// Bits taken in at a time.
 const SYMBOL_BITS: u32 = 8;
 /// The range is renormalised when it is at most this: 2^23.
 const BOTTOM: u32 = 1 << 23;
 /// One past the largest value: 2^31.
 const TOP: u32 = 1 << 31;
-/// Bits of a byte that reach the value one byte late: 32 minus 1, modulo 8,
+/// Bits of a byte that reach the value one byte late: 32 minus 2, modulo 8,
 /// plus one.
 const EXTRA: u32 = 7;
 /// `decode_uint` splits values of more bits than this into a range-coded

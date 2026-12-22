@@ -2,7 +2,14 @@
 # The base image is pinned by digest, so a changed tag cannot slip in.
 FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33
 
-RUN rustup component add clippy rustfmt
+RUN rustup component add clippy rustfmt llvm-tools
+
+# For `./run arm`: two 32-bit ARM processors without floating point, and an
+# emulator to run the tests on one of them.
+RUN rustup target add armv7-unknown-linux-musleabi thumbv7m-none-eabi \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends qemu-user \
+    && rm -rf /var/lib/apt/lists/*
 
 # cargo-deny checks dependencies against the RustSec advisories, allowed
 # sources and licences. A release binary, pinned by version and

@@ -11,6 +11,10 @@ publish = false
 
 [workspace]
 
+[features]
+# Our own codec in whole numbers: `FIXED=1 ./run opus-ref ...`.
+fixed = ["ours/fixed"]
+
 [dependencies]
 # Other Opus codecs in Rust, each pinned to the version measured.
 opus1 = "=0.3.0"

@@ -12,23 +12,29 @@
 //! - `mdct` is the inverse transform.
 //!
 //! The bits are read exactly as the format says, so the range decoder
-//! ends each frame as the encoder's did. The sound is floating point and
-//! equals the reference decoder's to within rounding.
+//! ends each frame as the encoder's did. The sound is worked out in the
+//! arithmetic of `num`, floating point or whole numbers, and equals the
+//! reference decoder's to within rounding.
 //!
 //! - `plc` fills in for a frame that was lost.
 //!
-//! Built so far: frames of 2.5 to 20 ms, one or two coded channels given
-//! out as one, at 8 to 48 kHz, alone or above SILK in a hybrid frame, with
-//! concealment of lost frames. Not yet: two channels given out as two.
+//! Built: frames of 2.5 to 20 ms, one or two coded channels given out as
+//! one or as two, at 8 to 48 kHz, alone or above SILK in a hybrid frame,
+//! with concealment of lost frames.
 
 mod bands;
 mod energy;
 mod mdct;
+#[cfg_attr(feature = "fixed", path = "plc_fixed.rs")]
 mod plc;
 mod pvq;
 mod rate;
 mod tables;
 
+use crate::num::{
+    add, add3, energy, energy_times, exponent, half, mul, mul2, noise, weight, Energy, Exponent,
+    Shape, Sound, Wave, Weight, ONE, TINY, ZERO,
+};
 use crate::range::RangeDecoder;
 use rate::BITRES;
 
@@ -44,16 +50,33 @@ const HISTORY: usize = 2048;
 const MIN_PERIOD: usize = 15;
 /// The post-filter's three shapes of taps: the weight of the sample one
 /// period back, of its two neighbours, and of theirs.
-const TAPS: [[f32; 3]; 3] = [
-    [0.306_640_63, 0.217_041_02, 0.129_638_67],
-    [0.463_867_2, 0.268_066_4, 0.0],
-    [0.799_804_7, 0.100_097_656, 0.0],
+const TAPS: [[Weight; 3]; 3] = [
+    [
+        weight(0.306_640_63),
+        weight(0.217_041_02),
+        weight(0.129_638_67),
+    ],
+    [weight(0.463_867_2), weight(0.268_066_4), ZERO],
+    [weight(0.799_804_7), weight(0.100_097_656), ZERO],
 ];
+/// Its gain, by the three bits that say it: 3/32 a step.
+const GAINS: [Weight; 8] = [
+    weight(0.093_75),
+    weight(0.187_5),
+    weight(0.281_25),
+    weight(0.375),
+    weight(0.468_75),
+    weight(0.562_5),
+    weight(0.656_25),
+    weight(0.75),
+];
+/// What a band's energy is taken for before it was ever coded.
+const NO_ENERGY: Energy = energy(-28.0);
 /// The band a hybrid frame's CELT part starts at: 8 kHz.
 pub const HYBRID_START: usize = 17;
 
 /// The window two blocks are lapped through, at sample `at` of 120.
-pub(crate) fn window(at: usize) -> f32 {
+pub(crate) fn window(at: usize) -> Weight {
     tables::WINDOW[at.min(OVERLAP - 1)]
 }
 
@@ -61,27 +84,26 @@ pub(crate) fn window(at: usize) -> f32 {
 pub struct Decoder {
     /// 48 kHz over the output rate.
     downsample: usize,
-    /// Channels given out, and channels the last frame coded.
+    /// Channels given out.
     outputs: usize,
-    coded: usize,
     /// Output at 48 kHz, before the de-emphasis; behind it the part the
     /// next block laps onto. One for each channel given out.
-    memory: [[f32; HISTORY + OVERLAP]; 2],
+    memory: [[Sound; HISTORY + OVERLAP]; 2],
     /// Each band's energy in the last frame, in the one before, in the
     /// one before that, and the background's: first channel, then second.
-    energy: [f32; 2 * BANDS],
-    energy_1: [f32; 2 * BANDS],
-    energy_2: [f32; 2 * BANDS],
-    background: [f32; 2 * BANDS],
+    energy: [Energy; 2 * BANDS],
+    energy_1: [Energy; 2 * BANDS],
+    energy_2: [Energy; 2 * BANDS],
+    background: [Energy; 2 * BANDS],
     seed: u32,
     /// The post-filter of the last frame and of the one before.
     period: usize,
     period_old: usize,
-    gain: f32,
-    gain_old: f32,
+    gain: Weight,
+    gain_old: Weight,
     tapset: usize,
     tapset_old: usize,
-    deemphasis: [f32; 2],
+    deemphasis: [Sound; 2],
     /// Frames' worth of loss before this frame, in 2.5 ms.
     lost: u32,
     /// For concealment: the predictor and pitch of the sound before a
@@ -89,7 +111,7 @@ pub struct Decoder {
     /// or after noise); whether the last frame was made up by repeating a
     /// pitch, so that the next must be joined to it; and the bands the
     /// last frame coded.
-    lpc: [[f32; plc::ORDER]; 2],
+    lpc: [[plc::Tap; plc::ORDER]; 2],
     pitch: usize,
     no_pitch: bool,
     join: bool,
@@ -145,22 +167,21 @@ impl Decoder {
         let mut decoder = Self {
             downsample: downsample(hertz),
             outputs,
-            coded: 1,
-            memory: [[0.0; HISTORY + OVERLAP]; 2],
-            energy: [0.0; 2 * BANDS],
-            energy_1: [0.0; 2 * BANDS],
-            energy_2: [0.0; 2 * BANDS],
-            background: [0.0; 2 * BANDS],
+            memory: [[ZERO; HISTORY + OVERLAP]; 2],
+            energy: [ZERO; 2 * BANDS],
+            energy_1: [ZERO; 2 * BANDS],
+            energy_2: [ZERO; 2 * BANDS],
+            background: [ZERO; 2 * BANDS],
             seed: 0,
             period: 0,
             period_old: 0,
-            gain: 0.0,
-            gain_old: 0.0,
+            gain: ZERO,
+            gain_old: ZERO,
             tapset: 0,
             tapset_old: 0,
-            deemphasis: [0.0; 2],
+            deemphasis: [ZERO; 2],
             lost: 0,
-            lpc: [[0.0; plc::ORDER]; 2],
+            lpc: [[ZERO; plc::ORDER]; 2],
             pitch: 0,
             no_pitch: true,
             join: false,
@@ -175,21 +196,21 @@ impl Decoder {
 
     /// Forgets everything, as before the first frame.
     pub fn reset(&mut self) {
-        self.memory = [[0.0; HISTORY + OVERLAP]; 2];
-        self.energy.fill(0.0);
-        self.energy_1.fill(-28.0);
-        self.energy_2.fill(-28.0);
-        self.background.fill(0.0);
+        self.memory = [[ZERO; HISTORY + OVERLAP]; 2];
+        self.energy.fill(ZERO);
+        self.energy_1.fill(NO_ENERGY);
+        self.energy_2.fill(NO_ENERGY);
+        self.background.fill(ZERO);
         self.seed = 0;
         self.period = 0;
         self.period_old = 0;
-        self.gain = 0.0;
-        self.gain_old = 0.0;
+        self.gain = ZERO;
+        self.gain_old = ZERO;
         self.tapset = 0;
         self.tapset_old = 0;
-        self.deemphasis = [0.0; 2];
+        self.deemphasis = [ZERO; 2];
         self.lost = 0;
-        self.lpc = [[0.0; plc::ORDER]; 2];
+        self.lpc = [[ZERO; plc::ORDER]; 2];
         self.pitch = 0;
         self.no_pitch = true;
         self.join = false;
@@ -232,7 +253,7 @@ impl Decoder {
         start: usize,
         end: usize,
         stereo: bool,
-        out: &mut [f32],
+        out: &mut [Sound],
     ) -> Result<usize, CeltError> {
         let lm = match samples {
             120 => 0,
@@ -250,7 +271,6 @@ impl Decoder {
             .ok_or(CeltError::OutputTooSmall)?;
 
         self.quiet = false;
-        self.coded = channels;
         // Two frames in a row arrived: a pitch can be trusted again.
         if self.lost == 0 {
             self.no_pitch = false;
@@ -280,7 +300,7 @@ impl Decoder {
         }
 
         // The post-filter that sharpens a pitch.
-        let (mut filter_gain, mut filter_period, mut filter_tapset) = (0f32, 0usize, 0usize);
+        let (mut filter_gain, mut filter_period, mut filter_tapset) = (ZERO, 0usize, 0usize);
         if start == 0 && tell + 16 <= total_bits {
             if range.decode_bit_logp(1) {
                 let octave = range.decode_uint(6);
@@ -289,7 +309,7 @@ impl Decoder {
                 if range.tell() as i32 + 2 <= total_bits {
                     filter_tapset = range.decode_icdf(&[2, 1, 0], 2);
                 }
-                filter_gain = 0.093_75 * (gain + 1) as f32;
+                filter_gain = GAINS[gain as usize];
             }
             tell = range.tell() as i32;
         }
@@ -304,17 +324,17 @@ impl Decoder {
 
         // After a loss the last energies are a guess: a careful one.
         if !intra && self.lost != 0 {
-            let missing = (self.lost >> lm).min(10) as f32;
-            let safety = [1.5, 0.5, 0.0, 0.0][lm];
+            const SAFETY: [Energy; 4] = [energy(1.5), energy(0.5), ZERO, ZERO];
+            let missing = (self.lost >> lm).min(10);
             for band in (0..2).flat_map(|c| (start..end).map(move |band| c * BANDS + band)) {
                 let (e0, e1, e2) = (self.energy[band], self.energy_1[band], self.energy_2[band]);
                 self.energy[band] = if e0 < e1.max(e2) {
                     // Falling already: it goes on falling.
-                    let slope = (e1 - e0).max(0.5 * (e2 - e0));
-                    (e0 - ((1.0 + missing) * slope).max(0.0)).max(-20.0)
+                    let slope = (e1 - e0).max(half(e2 - e0));
+                    (e0 - energy_times(slope, 1 + missing).max(ZERO)).max(const { energy(-20.0) })
                 } else {
                     e0.min(e1).min(e2)
-                } - safety;
+                } - SAFETY[lm];
             }
         }
 
@@ -383,7 +403,7 @@ impl Decoder {
         );
 
         // The shapes.
-        let mut shapes = [0f32; 2 * MAX_FRAME];
+        let mut shapes: [Shape; 2 * MAX_FRAME] = [ZERO; 2 * MAX_FRAME];
         let mut masks = [0u8; 2 * BANDS];
         {
             let (x, y) = shapes.split_at_mut(MAX_FRAME);
@@ -402,7 +422,9 @@ impl Decoder {
                     balance: allocation.balance,
                     lm,
                     coded: allocation.coded,
-                    no_inversion: true,
+                    // Mixed into one, an inverted channel would cancel the
+                    // other.
+                    no_inversion: self.outputs == 1,
                     heard: self.heard(),
                 },
                 &mut x[..n],
@@ -440,24 +462,29 @@ impl Decoder {
             );
         }
         if silence {
-            self.energy.fill(-28.0);
+            self.energy.fill(NO_ENERGY);
         }
 
         // Back to samples, lapped onto the frame before.
         self.shift(n);
         let at = HISTORY - n;
-        let mut spectra = [0f32; 2 * MAX_FRAME];
-        for c in 0..channels {
-            bands::denormalise(
-                &shapes[c * MAX_FRAME..c * MAX_FRAME + n],
-                &mut spectra[c * MAX_FRAME..c * MAX_FRAME + n],
-                &self.energy[c * BANDS..(c + 1) * BANDS],
-                start,
-                end,
-                m,
-                self.downsample,
-                silence,
-            );
+        // The shapes become the spectra, in place.
+        let spectra: &mut [Wave; 2 * MAX_FRAME] = &mut shapes;
+        let exponent = self.exponent(start, end, m, channels);
+        if silence {
+            spectra.fill(ZERO);
+        } else {
+            for c in 0..channels {
+                bands::denormalise(
+                    &mut spectra[c * MAX_FRAME..c * MAX_FRAME + n],
+                    &self.energy[c * BANDS..(c + 1) * BANDS],
+                    start,
+                    end,
+                    m,
+                    self.downsample,
+                    exponent,
+                );
+            }
         }
         self.period = self.period.max(MIN_PERIOD);
         self.period_old = self.period_old.max(MIN_PERIOD);
@@ -466,14 +493,20 @@ impl Decoder {
         } else {
             (1, n, 3 - lm)
         };
-        self.mix(&mut spectra, n, channels);
+        self.mix(spectra, n, channels);
         for c in 0..self.outputs {
             // One coded channel is both channels given out.
             let from = if channels == 2 { c * MAX_FRAME } else { 0 };
             let spectrum = &spectra[from..from + n];
             let memory = &mut self.memory[c];
             for b in 0..blocks {
-                mdct::inverse(&spectrum[b..], blocks, &mut memory[at + block * b..], shift);
+                mdct::inverse(
+                    &spectrum[b..],
+                    blocks,
+                    &mut memory[at + block * b..],
+                    shift,
+                    exponent,
+                );
             }
 
             // The post-filter: the last frame's over the first short
@@ -521,22 +554,22 @@ impl Decoder {
         }
         if transient {
             for (kept, &new) in self.energy_1.iter_mut().zip(&self.energy) {
-                *kept = kept.min(new);
+                *kept = (*kept).min(new);
             }
         } else {
             self.energy_2 = self.energy_1;
             self.energy_1 = self.energy;
         }
         // The background's energy may rise by 2.4 dB a second.
-        let rise = (self.lost + m as u32).min(160) as f32 * 0.001;
+        let rise = energy_times(const { energy(0.001) }, (self.lost + m as u32).min(160));
         for (kept, &new) in self.background.iter_mut().zip(&self.energy) {
             *kept = (*kept + rise).min(new);
         }
         for c in 0..2 {
             for band in (0..start).chain(end..BANDS) {
-                self.energy[c * BANDS + band] = 0.0;
-                self.energy_1[c * BANDS + band] = -28.0;
-                self.energy_2[c * BANDS + band] = -28.0;
+                self.energy[c * BANDS + band] = ZERO;
+                self.energy_1[c * BANDS + band] = NO_ENERGY;
+                self.energy_2[c * BANDS + band] = NO_ENERGY;
             }
         }
         // The range decoder's last state is also the seed of the next
@@ -547,10 +580,16 @@ impl Decoder {
         Ok(self.give_out(n, out))
     }
 
+    /// Sets the band above the last that `conceal` makes up, which a frame
+    /// that is decoded sets by itself.
+    pub fn set_end(&mut self, end: usize) {
+        self.end = end;
+    }
+
     /// A frame of `samples` at 48 kHz that was lost, made up into `out`.
     /// `start` is the first band the lost frame would have coded: 0, or
     /// `HYBRID_START` after hybrid frames.
-    pub fn conceal(&mut self, samples: usize, start: usize, out: &mut [f32]) -> usize {
+    pub fn conceal(&mut self, samples: usize, start: usize, out: &mut [Sound]) -> usize {
         let lm = match samples {
             120 => 0,
             240 => 1,
@@ -563,47 +602,53 @@ impl Decoder {
         self.quiet = false;
         if self.lost >= 40 || start != 0 || self.no_pitch {
             // Noise in the shape of the last spectrum, falling towards
-            // the background: for each channel the last frame coded.
+            // the background: its own for each channel given out. After a
+            // frame of one coded channel both have that one's energies.
             self.shift(n);
             let end = self.end.clamp(start + 1, BANDS);
-            let decay = if self.lost == 0 { 1.5 } else { 0.5 };
-            let channels = self.coded;
-            let mut spectra = [0f32; 2 * MAX_FRAME];
-            let mut seed = self.seed;
+            let decay = if self.lost == 0 {
+                const { energy(1.5) }
+            } else {
+                const { energy(0.5) }
+            };
+            let channels = self.outputs;
             for c in 0..channels {
                 for band in c * BANDS + start..c * BANDS + end {
                     self.energy[band] = self.background[band].max(self.energy[band] - decay);
                 }
-                let mut shape = [0f32; MAX_FRAME];
+            }
+            let exponent = self.exponent(start, end, 1 << lm, channels);
+            let mut spectra: [Wave; 2 * MAX_FRAME] = [ZERO; 2 * MAX_FRAME];
+            let mut seed = self.seed;
+            for c in 0..channels {
+                let shape = &mut spectra[c * MAX_FRAME..c * MAX_FRAME + n];
                 for band in start..end {
                     let from = (tables::BANDS[band] as usize) << lm;
                     let to = (tables::BANDS[band + 1] as usize) << lm;
                     for value in &mut shape[from..to] {
                         seed = bands::lcg(seed);
-                        *value = ((seed as i32) >> 20) as f32;
+                        *value = noise(seed);
                     }
-                    bands::normalise(&mut shape[from..to], 1.0);
+                    bands::normalise(&mut shape[from..to], ONE);
                 }
                 bands::denormalise(
-                    &shape[..n],
-                    &mut spectra[c * MAX_FRAME..c * MAX_FRAME + n],
+                    shape,
                     &self.energy[c * BANDS..(c + 1) * BANDS],
                     start,
                     end,
                     1 << lm,
                     self.downsample,
-                    false,
+                    exponent,
                 );
             }
             self.seed = seed;
-            self.mix(&mut spectra, n, channels);
-            for c in 0..self.outputs {
-                let from = if channels == 2 { c * MAX_FRAME } else { 0 };
+            for c in 0..channels {
                 mdct::inverse(
-                    &spectra[from..from + n],
+                    &spectra[c * MAX_FRAME..c * MAX_FRAME + n],
                     1,
                     &mut self.memory[c][HISTORY - n..],
                     3 - lm,
+                    exponent,
                 );
             }
             self.no_pitch = true;
@@ -636,12 +681,20 @@ impl Decoder {
         self.join = false;
     }
 
+    /// The exponent for the spectra of the bands `start..end`, of as many
+    /// channels as were coded.
+    fn exponent(&self, start: usize, end: usize, m: usize, channels: usize) -> Exponent {
+        let bands =
+            |c: usize| bands::loud_bands(&self.energy[c * BANDS..(c + 1) * BANDS], start, end, m);
+        exponent((0..channels).flat_map(bands))
+    }
+
     /// Two coded channels for one given out: their mean, in the first.
-    fn mix(&self, spectra: &mut [f32], n: usize, channels: usize) {
+    fn mix(&self, spectra: &mut [Wave], n: usize, channels: usize) {
         if channels == 2 && self.outputs == 1 {
             let (first, second) = spectra.split_at_mut(MAX_FRAME);
             for (a, &b) in first[..n].iter_mut().zip(&second[..n]) {
-                *a = 0.5 * *a + 0.5 * b;
+                *a = half(*a) + half(b);
             }
         }
     }
@@ -652,31 +705,32 @@ impl Decoder {
     fn fold(&mut self, c: usize, n: usize) {
         let at = HISTORY - n;
         let memory = &mut self.memory[c];
-        let mut plain = [0f32; OVERLAP];
+        let mut plain = [ZERO; OVERLAP];
         plain.copy_from_slice(&memory[at..at + OVERLAP]);
-        if self.gain != 0.0 || self.gain_old != 0.0 {
+        if self.gain != ZERO || self.gain_old != ZERO {
             let period = self.period.max(MIN_PERIOD).min(at - 2);
-            let taps = TAPS[self.tapset.min(2)].map(|tap| -self.gain * tap);
-            if self.gain != 0.0 {
+            let taps = TAPS[self.tapset.min(2)].map(|tap| mul(-self.gain, tap));
+            if self.gain != ZERO {
                 for (i, value) in plain.iter_mut().enumerate() {
                     let back = at + i - period;
-                    *value = memory[at + i]
-                        + taps[0] * memory[back]
-                        + taps[1] * (memory[back + 1] + memory[back - 1])
-                        + taps[2] * (memory[back + 2] + memory[back - 2]);
+                    *value = filtered(memory, at + i, back, &taps);
                 }
             }
         }
         for i in 0..OVERLAP / 2 {
-            memory[at + i] = tables::WINDOW[i] * plain[OVERLAP - 1 - i]
-                + tables::WINDOW[OVERLAP - i - 1] * plain[i];
+            memory[at + i] = mul2(
+                plain[OVERLAP - 1 - i],
+                tables::WINDOW[i],
+                plain[i],
+                tables::WINDOW[OVERLAP - i - 1],
+            );
         }
     }
 
     /// The newest `n` samples of each channel through the de-emphasis,
     /// every `downsample`-th of them into `out`, the channels in turn.
-    fn give_out(&mut self, n: usize, out: &mut [f32]) -> usize {
-        const COEFFICIENT: f32 = 0.850_006_1;
+    fn give_out(&mut self, n: usize, out: &mut [Sound]) -> usize {
+        const COEFFICIENT: Weight = weight(0.850_006_1);
         let outputs = self.outputs;
         let mut written = 0;
         for c in 0..outputs {
@@ -686,10 +740,10 @@ impl Decoder {
             for (group, out) in newest.chunks_exact(self.downsample).zip(targets) {
                 // The first of each group goes out; the filter runs over
                 // all.
-                let mut first = 0.0;
+                let mut first = ZERO;
                 for (at, &sample) in group.iter().enumerate() {
-                    let value = sample + 1e-30 + carried;
-                    carried = COEFFICIENT * value;
+                    let value = add(sample + TINY, carried);
+                    carried = mul(value, COEFFICIENT);
                     if at == 0 {
                         first = value;
                     }
@@ -747,54 +801,57 @@ fn tf_decode(
     tf
 }
 
+/// The sample at `here` and, over five taps, those around `back`.
+#[inline(always)]
+fn filtered(memory: &[Sound], here: usize, back: usize, taps: &[Weight; 3]) -> Sound {
+    add3(
+        memory[here],
+        taps,
+        memory[back],
+        memory[back + 1] + memory[back - 1],
+        memory[back + 2] + memory[back - 2],
+    )
+}
+
 /// The post-filter: adds to each sample the output one pitch period back,
 /// over five taps. Over the first 120 samples it crosses from one period,
 /// gain and shape of taps to the next. It works in place on `memory` from
 /// `at`, so what it looks back on is already filtered.
 #[allow(clippy::too_many_arguments)]
 fn comb_filter(
-    memory: &mut [f32],
+    memory: &mut [Sound],
     at: usize,
     period0: usize,
     period1: usize,
     n: usize,
-    gain0: f32,
-    gain1: f32,
+    gain0: Weight,
+    gain1: Weight,
     tapset0: usize,
     tapset1: usize,
 ) {
-    if gain0 == 0.0 && gain1 == 0.0 {
+    if gain0 == ZERO && gain1 == ZERO {
         return;
     }
     let period0 = period0.clamp(MIN_PERIOD, at - 2);
     let period1 = period1.clamp(MIN_PERIOD, at - 2);
-    let g0 = TAPS[tapset0.min(2)].map(|tap| gain0 * tap);
-    let g1 = TAPS[tapset1.min(2)].map(|tap| gain1 * tap);
+    let g0 = TAPS[tapset0.min(2)].map(|tap| mul(gain0, tap));
+    let g1 = TAPS[tapset1.min(2)].map(|tap| mul(gain1, tap));
     let same = gain0 == gain1 && period0 == period1 && tapset0 == tapset1;
     let overlap = if same { 0 } else { OVERLAP.min(n) };
     for i in 0..overlap {
         let here = at + i;
-        let window = tables::WINDOW[i] * tables::WINDOW[i];
-        let old = here - period0;
-        let new = here - period1;
-        memory[here] = memory[here]
-            + (1.0 - window) * g0[0] * memory[old]
-            + (1.0 - window) * g0[1] * (memory[old + 1] + memory[old - 1])
-            + (1.0 - window) * g0[2] * (memory[old + 2] + memory[old - 2])
-            + window * g1[0] * memory[new]
-            + window * g1[1] * (memory[new + 1] + memory[new - 1])
-            + window * g1[2] * (memory[new + 2] + memory[new - 2]);
+        let window = mul(tables::WINDOW[i], tables::WINDOW[i]);
+        let falling = g0.map(|tap| mul(ONE - window, tap));
+        let rising = g1.map(|tap| mul(window, tap));
+        memory[here] = filtered(memory, here, here - period0, &falling);
+        memory[here] = filtered(memory, here, here - period1, &rising);
     }
-    if gain1 == 0.0 {
+    if gain1 == ZERO {
         return;
     }
     for i in overlap..n {
         let here = at + i;
-        let new = here - period1;
-        memory[here] = memory[here]
-            + g1[0] * memory[new]
-            + g1[1] * (memory[new + 1] + memory[new - 1])
-            + g1[2] * (memory[new + 2] + memory[new - 2]);
+        memory[here] = filtered(memory, here, here - period1, &g1);
     }
 }
 
@@ -818,5 +875,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sound that has only just begun, after a silence that holds a residue
+    /// of far less than one step of 16 bits: the residue must not pass for a
+    /// repetition. The periods are those the search in 32-bit floating point
+    /// finds.
+    #[test]
+    fn a_sound_just_begun_has_the_same_pitch_in_both_arithmetics() {
+        let mut found = Vec::new();
+        for (residue, loud) in [(1, 1), (1, 3), (1, 15), (1, 60), (1, 100), (4, 1)] {
+            let mut seed = 11u32;
+            let mut memory = [ZERO; HISTORY + OVERLAP];
+            for (at, value) in memory[..HISTORY].iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as i32;
+                *value = if at < HISTORY - 120 {
+                    let quiet = noise % (2 * residue + 1) - residue;
+                    crate::num::part(crate::num::from_i16(quiet as i16), 4096)
+                } else {
+                    let pulse = if at < HISTORY - 80 { loud } else { -loud / 4 };
+                    crate::num::from_i16((pulse + noise % (loud + 1)) as i16)
+                };
+            }
+            found.push(plc::pitch(&memory, None));
+        }
+        assert_eq!(found, [102, 102, 104, 113, 110, 102]);
     }
 }

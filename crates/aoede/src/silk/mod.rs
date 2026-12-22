@@ -13,6 +13,9 @@
 //!
 //! - `resample` brings SILK's rate to the rate the decoder gives out.
 //!
+//! - `encode` is the encoder, `analysis` its numbers and `write` the
+//!   counterpart of `frame`.
+//!
 //! - `conceal` fills in for a frame that was lost or not sent.
 //!
 //! Built: one or two coded channels, any of the three rates, 10 to 60 ms,
@@ -20,6 +23,8 @@
 //! 8 to 48 kHz as one channel (of two coded channels the mid) or as two,
 //! left and right in turn, with concealment and comfort noise.
 
+#[cfg_attr(feature = "fixed", path = "analysis_fixed.rs")]
+mod analysis;
 mod conceal;
 mod encode;
 mod frame;
@@ -31,6 +36,7 @@ mod tables;
 mod write;
 
 use crate::range::RangeDecoder;
+use alloc::boxed::Box;
 pub use encode::Encoder;
 use frame::{read_indices, read_pulses, Carry, Coding};
 use math::{mla_w16, round_shift, saturate16};
@@ -41,6 +47,9 @@ pub(crate) const MAX_ORDER: usize = 16;
 pub(crate) const MAX_SUBFRAMES: usize = 4;
 /// The samples of the longest SILK frame: 20 ms at 16 kHz.
 pub(crate) const MAX_FRAME: usize = 320;
+/// Input the encoder keeps before the frame: 20 ms, as far as the decoder
+/// looks back.
+const MAX_MEMORY: usize = MAX_FRAME;
 /// The most SILK frames in one Opus frame: 60 ms.
 pub(crate) const MAX_FRAMES: usize = 3;
 
@@ -573,7 +582,7 @@ impl Decoder {
     /// sent, at the decoder's output rate, and returns the samples
     /// written: the last speech carried on and faded, with comfort noise
     /// under it. Before any frame was decoded there is nothing to carry
-    /// on, and it is silence.
+    /// on, and it is silence. `out` must hold them.
     pub fn conceal(&mut self, milliseconds: usize, out: &mut [i16]) -> usize {
         let out_khz = self.output.hertz() / 1000;
         let wanted = (self.outputs * milliseconds * out_khz).min(out.len());
@@ -612,6 +621,12 @@ impl Decoder {
                 false,
                 &mut out[written..],
             );
+        }
+        // The next gain is no longer held to what came before the gap; a
+        // gap filled from copies leaves it held.
+        self.first.last_gain_index = 10;
+        if let Some(side) = self.second.as_deref_mut() {
+            side.last_gain_index = 10;
         }
         out[written..].fill(0);
         wanted

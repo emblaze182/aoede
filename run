@@ -42,7 +42,7 @@ case "${1:-help}" in
     # Its own image, with libopus and the conformance vectors; its own
     # crates and lock file. The image is built on first use, which
     # downloads libopus and the vectors.
-    # FIXED=1 takes our codec in whole numbers; ONLY=ours leaves the others out.
+    # FIXED=1 takes our codec in whole numbers; ONLY=ours,opus1 keeps those two.
     shift
     fixed=${FIXED:+--features fixed}; folder=/target${FIXED:+/fixed}
     docker compose build -q opus-ref
@@ -89,7 +89,7 @@ Usage: ./run <command>
            Measure this codec and other Rust Opus codecs against libopus
            and the conformance vectors; streams: 1 to N calls in turn,
            as a server has them. FIXED=1 takes this codec in whole numbers,
-           ONLY=ours leaves the others out
+           ONLY=ours,opus1 keeps those two
   opus-profile decode|decode-wide|decode-speech|decode-speech-wide|encode [CODEC] [SECONDS]
            Where a codec's time goes (perf)
   check    Run lint and test

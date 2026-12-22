@@ -8,42 +8,46 @@ The name is that of the muse of voice and song.
 
 ## Results
 
-Measured with `./run opus-ref` on one core of an Apple M4 Max (arm64, Linux in Docker), against libopus 1.5.2 built with its defaults. The tables are those of version 0.1.0; since then the encoder takes about a tenth less time. Times are nanoseconds per packet; the figure in brackets is the time relative to libopus, so lower is better. `opus1` 0.3.0 was the fastest of the other Rust Opus codecs measured.
+Version 0.2.0, measured with `./run opus-ref` on one core of an Apple M4 Max (arm64, Linux in Docker), against libopus 1.5.2 built with its defaults. aoede is there twice: the default build, which computes in floating point, and the build with the feature `fixed`, in whole numbers only (`FIXED=1 ./run opus-ref`; see [Without floating point](#without-floating-point)). Times are nanoseconds per packet; the figure in brackets is the time relative to libopus, so lower is better. `opus1` 0.3.0 was the fastest of the other Rust Opus codecs measured.
 
-**Conformance.** The decoder passes all 120 runs of the conformance test vectors of RFC 6716 and RFC 8251 (12 vectors, 5 output rates, mono and stereo), with every final range equal to the reference's.
+**Conformance.** Both builds of the decoder pass all 120 runs of the conformance test vectors of RFC 6716 and RFC 8251 (12 vectors, 5 output rates, mono and stereo), with every final range equal to the reference's.
 
-**Decoding speech.** Streams made by libopus, 20 ms packets. For every stream in this table the output is libopus's, sample for sample.
+**Decoding speech.** Streams made by libopus, 20 ms packets, each time the best of three runs of the rig. For every stream in this table the output is libopus's, sample for sample.
 
-| Stream | libopus | aoede | opus1 |
-|---|---|---|---|
-| 8 kHz, 12 kbit/s | 3272 | 1663 (0.51) | 1685 (0.51) |
-| 8 kHz, 20 kbit/s | 4008 | 1973 (0.49) | 2281 (0.57) |
-| 16 kHz, 16 kbit/s | 5956 | 2963 (0.50) | 2716 (0.46) |
-| 16 kHz, 24 kbit/s | 6754 | 3370 (0.50) | 3402 (0.50) |
-| 48 kHz hybrid, 28 kbit/s, given out at 16 kHz | 11491 | 3223 (0.28) | 5979 (0.52) |
+| Stream | libopus | aoede | aoede, `fixed` | opus1 |
+|---|---|---|---|---|
+| 8 kHz, 12 kbit/s | 3216 | 1614 (0.50) | 1629 (0.51) | 1655 (0.51) |
+| 8 kHz, 20 kbit/s | 3928 | 1974 (0.50) | 1989 (0.51) | 2242 (0.57) |
+| 16 kHz, 16 kbit/s | 5833 | 2932 (0.50) | 2916 (0.50) | 2667 (0.46) |
+| 16 kHz, 24 kbit/s | 6569 | 3290 (0.50) | 3272 (0.50) | 3308 (0.50) |
+| 48 kHz hybrid, 28 kbit/s, given out at 16 kHz | 11156 | 3159 (0.28) | 3179 (0.28) | 5829 (0.52) |
 
 The last line is fast because the decoder skips the part of a hybrid frame that an output at 16 kHz cannot carry.
 
-**Decoding everything.** Over all 12 conformance vectors at 48 kHz stereo, which are mostly music, aoede takes 14942 ns a packet (0.80 of libopus's 18671). `opus1` is faster there, at 10441 (0.56). This codec is tuned for speech.
+**Decoding everything.** Over all 12 conformance vectors at 48 kHz stereo, which are mostly music, aoede takes 14492 ns a packet (0.81 of libopus's 17976), and 16163 (0.90) with `fixed`. `opus1` is faster there, at 9629 (0.54). This codec is tuned for speech.
 
-**Encoding speech.** 60 s of speech in 20 ms packets. libopus decodes every packet. Each time is the best of three runs of the rig.
+**Encoding speech.** 60 s of speech in 20 ms packets. libopus decodes every packet. Each time is the best of five runs of the rig.
 
 | Input, bitrate asked | Encoder | ns per packet | kbit/s made | Signal to noise by frame, dB |
 |---|---|---|---|---|
-| 8 kHz, 12 kbit/s | libopus | 43578 | 10.5 | 8.8 |
-| | aoede | 15841 (0.36) | 11.7 | 14.0 |
-| | opus1 | 25529 (0.59) | 10.5 | 8.8 |
-| 8 kHz, 20 kbit/s | libopus | 43040 | 17.3 | 9.6 |
-| | aoede | 16484 (0.38) | 19.5 | 20.8 |
-| | opus1 | 27155 (0.63) | 17.6 | 9.6 |
-| 16 kHz, 16 kbit/s | libopus | 90111 | 14.4 | 9.1 |
-| | aoede | 30173 (0.33) | 15.7 | 13.3 |
-| | opus1 | 48811 (0.54) | 14.4 | 9.1 |
-| 16 kHz, 24 kbit/s | libopus | 93080 | 21.2 | 9.9 |
-| | aoede | 30803 (0.33) | 23.8 | 17.5 |
-| | opus1 | 49259 (0.53) | 21.5 | 9.9 |
+| 8 kHz, 12 kbit/s | libopus | 38786 | 10.5 | 8.8 |
+| | aoede | 13276 (0.34) | 11.7 | 14.0 |
+| | aoede, `fixed` | 11473 (0.30) | 11.7 | 14.0 |
+| | opus1 | 24143 (0.62) | 10.5 | 8.8 |
+| 8 kHz, 20 kbit/s | libopus | 40406 | 17.3 | 9.6 |
+| | aoede | 13979 (0.35) | 19.5 | 20.8 |
+| | aoede, `fixed` | 12035 (0.30) | 19.5 | 20.8 |
+| | opus1 | 24732 (0.61) | 17.6 | 9.6 |
+| 16 kHz, 16 kbit/s | libopus | 84482 | 14.4 | 9.1 |
+| | aoede | 25677 (0.30) | 15.7 | 13.3 |
+| | aoede, `fixed` | 24331 (0.29) | 15.7 | 13.3 |
+| | opus1 | 46291 (0.55) | 14.4 | 9.1 |
+| 16 kHz, 24 kbit/s | libopus | 85848 | 21.2 | 9.9 |
+| | aoede | 26760 (0.31) | 23.8 | 17.5 |
+| | aoede, `fixed` | 25010 (0.29) | 23.8 | 17.5 |
+| | opus1 | 46574 (0.54) | 21.5 | 9.9 |
 
-Read the last column with care. It measures how close the decoded waveform is to the source, which is what this encoder aims at; it is not a listening test. aoede also makes packets about a tenth larger for the same bitrate asked, which accounts for part of the gain. The spectral distance to the source is about the same for all three encoders.
+Read the last column with care. It measures how close the decoded waveform is to the source, which is what this encoder aims at; it is not a listening test. aoede also makes packets about a tenth larger for the same bitrate asked, which accounts for part of the gain. The spectral distance to the source is about the same for all of them.
 
 ## Without floating point
 
@@ -66,7 +70,7 @@ These are instructions, not times: a program waits for its memory as well. `./ru
 
 **Quality.** SILK decoding is exact either way. CELT differs from the build in floating point by at most one step of 16 bits on the conformance vectors, and passes all 120 runs. The encoder reaches the same signal to noise (within 0.05 dB) at the same bitrate.
 
-**With a floating-point unit** `fixed` works too. On the M4 Max it encodes speech at 8 kHz in about 13 % less time than the build in floating point and at 16 kHz in about the same, and decodes music in 5 to 17 % more.
+**With a floating-point unit** `fixed` works too. On the M4 Max it encodes speech in less time than the build in floating point, about 14 % at 8 kHz and 5 to 7 % at 16 kHz, decodes speech in the same time, and takes about 12 % longer over the conformance vectors, which are mostly music.
 
 ## What is built
 

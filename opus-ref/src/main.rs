@@ -157,20 +157,26 @@ fn scratch(name: &str) -> PathBuf {
 
 const RATES: [u32; 5] = [48_000, 24_000, 16_000, 12_000, 8_000];
 
+/// Whether a codec is to run: `ONLY` keeps those whose names start with one
+/// of its parts, `ONLY=ours,opus1` for two. Without it all run.
+fn chosen(name: &str) -> bool {
+    std::env::var("ONLY").map_or(true, |only| {
+        only.split(',').any(|start| name.starts_with(start))
+    })
+}
+
 /// Every decoder on the 12 vectors, at five output rates, mono and stereo,
 /// as libopus's `run_vectors.sh` does: 120 runs each. A run passes when
 /// `opus_compare` accepts the output against the vector's reference decode
-/// of RFC 8251, either of its two. `ONLY` keeps the decoders whose names
-/// start with it.
+/// of RFC 8251, either of its two.
 fn conformance() {
-    let only = std::env::var("ONLY").unwrap_or_default();
     println!("## Conformance: the 12 test vectors, 5 rates, mono and stereo (120 runs)\n");
     println!("| Decoder | Passed | Lowest quality of a pass | Refused packets | Panics | Final range differs |");
     println!("|---|---|---|---|---|---|");
     let pcm_file = scratch("out.pcm");
     // The control: libopus's own decoder through the same runs. Anything
     // but all passed would be a fault of the rig.
-    if "libopus".starts_with(&only) {
+    if chosen("libopus") {
         let (mut passed, mut runs) = (0, 0);
         let mut lowest = f64::MAX;
         let decoded_file = scratch("control.pcm");
@@ -210,7 +216,7 @@ fn conformance() {
         println!("| libopus (the control) | {passed} of {runs} | {lowest:.1} % | 0 | 0 | - |");
     }
     for (name, make) in codecs::decoders() {
-        if !name.starts_with(&only) {
+        if !chosen(name) {
             continue;
         }
         let (mut passed, mut runs) = (0, 0);
@@ -394,6 +400,9 @@ fn speed() {
         reference[0], reference[1], reference[2]
     );
     for (name, make) in codecs::decoders() {
+        if !chosen(name) {
+            continue;
+        }
         let mut cells = Vec::new();
         for (index, (_, rate, channels, numbers)) in cases.iter().enumerate() {
             let (mut total, mut count) = (0u64, 0u64);
@@ -696,10 +705,8 @@ fn encode_at(rate: u32, bitrates: [u32; 2]) {
         // the signal under test.
         let at_48k = reference_decode(&bit_file, &out_file, 48_000, 2).unwrap_or_default();
         reference_streams.push((bitrate, stream, at_48k));
-        // `ONLY` keeps the encoders whose names start with it, and
         // `OURS_ASK` asks ours for other bitrates, one row each: for work
         // on one encoder.
-        let only = std::env::var("ONLY").ok();
         let asks: Vec<u32> = std::env::var("OURS_ASK")
             .ok()
             .map(|text| {
@@ -710,10 +717,7 @@ fn encode_at(rate: u32, bitrates: [u32; 2]) {
             .unwrap_or_default();
         let mut rows: Vec<(String, codecs::MakeEncoder, u32)> = Vec::new();
         for (name, make) in codecs::encoders() {
-            if only
-                .as_ref()
-                .is_some_and(|start| !name.starts_with(start.as_str()))
-            {
+            if !chosen(name) {
                 continue;
             }
             if name == "ours" && !asks.is_empty() {
@@ -930,6 +934,9 @@ fn speech_decode() {
         let at_48k = reference_decode(&bit_file, &out_file, 48_000, 2).unwrap_or_default();
         std::fs::write(&reference_pcm, pcm_bytes(&at_48k)).unwrap();
         for (name, make) in codecs::decoders() {
+            if !chosen(name) {
+                continue;
+            }
             let Some(ns) = time_decoder_over(make, rate, 1, &list, PASSES) else {
                 println!("| {name} | {label} | failed | - | - |");
                 continue;

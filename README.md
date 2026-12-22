@@ -8,46 +8,51 @@ The name is that of the muse of voice and song.
 
 ## Results
 
-Version 0.2.0, measured with `./run opus-ref` on one core of an Apple M4 Max (arm64, Linux in Docker), against libopus 1.5.2 built with its defaults. aoede is there twice: the default build, which computes in floating point, and the build with the feature `fixed`, in whole numbers only (`FIXED=1 ./run opus-ref`; see [Without floating point](#without-floating-point)). Times are nanoseconds per packet; the figure in brackets is the time relative to libopus, so lower is better. `opus1` 0.3.0 was the fastest of the other Rust Opus codecs measured.
+Version 0.2.0, measured with `./run opus-ref` on one core of an Apple M4 Max (arm64, Linux in Docker), against libopus 1.5.2 built with its defaults. aoede is there twice: the default build, which computes in floating point, and the build with the feature `fixed`, in whole numbers only (`FIXED=1 ./run opus-ref`; see [Without floating point](#without-floating-point)). Times are microseconds per packet; the figure in brackets is the time relative to libopus, so lower is better. `opus1` 0.3.0 was the fastest of the other Rust Opus codecs measured.
 
-**Conformance.** Both builds of the decoder pass all 120 runs of the conformance test vectors of RFC 6716 and RFC 8251 (12 vectors, 5 output rates, mono and stereo), with every final range equal to the reference's.
+### Conformance
 
-**Decoding speech.** Streams made by libopus, 20 ms packets, each time the best of three runs of the rig. For every stream in this table the output is libopus's, sample for sample.
+Both builds of the decoder pass all 120 runs of the conformance test vectors of RFC 6716 and RFC 8251 (12 vectors, 5 output rates, mono and stereo), with every final range equal to the reference's.
+
+### Encoding speech
+
+60 s of speech in 20 ms packets, the best of five runs of the rig. Microseconds per packet:
+
+| Input, bitrate asked | libopus | aoede | aoede, `fixed` | opus1 |
+|---|---|---|---|---|
+| 8 kHz, 12 kbit/s | 38.8 | 13.3 (0.34) | 11.5 (0.30) | 24.1 (0.62) |
+| 8 kHz, 20 kbit/s | 40.4 | 14.0 (0.35) | 12.0 (0.30) | 24.7 (0.61) |
+| 16 kHz, 16 kbit/s | 84.5 | 25.7 (0.30) | 24.3 (0.29) | 46.3 (0.55) |
+| 16 kHz, 24 kbit/s | 85.8 | 26.8 (0.31) | 25.0 (0.29) | 46.6 (0.54) |
+
+libopus decodes every packet. The bitrate made (kbit/s) / the signal to noise by frame (dB):
+
+| Input, bitrate asked | libopus | aoede | aoede, `fixed` | opus1 |
+|---|---|---|---|---|
+| 8 kHz, 12 kbit/s | 10.5 / 8.8 | 11.7 / 14.0 | 11.7 / 14.0 | 10.5 / 8.8 |
+| 8 kHz, 20 kbit/s | 17.3 / 9.6 | 19.5 / 20.8 | 19.5 / 20.8 | 17.6 / 9.6 |
+| 16 kHz, 16 kbit/s | 14.4 / 9.1 | 15.7 / 13.3 | 15.7 / 13.3 | 14.4 / 9.1 |
+| 16 kHz, 24 kbit/s | 21.2 / 9.9 | 23.8 / 17.5 | 23.8 / 17.5 | 21.5 / 9.9 |
+
+Read the signal to noise with care. It measures how close the decoded waveform is to the source, which is what this encoder aims at; it is not a listening test. aoede also makes packets about a tenth larger for the same bitrate asked, which accounts for part of the gain. The spectral distance to the source is about the same for all of them.
+
+### Decoding speech
+
+Streams made by libopus, 20 ms packets, the best of three runs of the rig. Microseconds per packet; for every stream in this table the output is libopus's, sample for sample.
 
 | Stream | libopus | aoede | aoede, `fixed` | opus1 |
 |---|---|---|---|---|
-| 8 kHz, 12 kbit/s | 3216 | 1614 (0.50) | 1629 (0.51) | 1655 (0.51) |
-| 8 kHz, 20 kbit/s | 3928 | 1974 (0.50) | 1989 (0.51) | 2242 (0.57) |
-| 16 kHz, 16 kbit/s | 5833 | 2932 (0.50) | 2916 (0.50) | 2667 (0.46) |
-| 16 kHz, 24 kbit/s | 6569 | 3290 (0.50) | 3272 (0.50) | 3308 (0.50) |
-| 48 kHz hybrid, 28 kbit/s, given out at 16 kHz | 11156 | 3159 (0.28) | 3179 (0.28) | 5829 (0.52) |
+| 8 kHz, 12 kbit/s | 3.22 | 1.61 (0.50) | 1.63 (0.51) | 1.66 (0.51) |
+| 8 kHz, 20 kbit/s | 3.93 | 1.97 (0.50) | 1.99 (0.51) | 2.24 (0.57) |
+| 16 kHz, 16 kbit/s | 5.83 | 2.93 (0.50) | 2.92 (0.50) | 2.67 (0.46) |
+| 16 kHz, 24 kbit/s | 6.57 | 3.29 (0.50) | 3.27 (0.50) | 3.31 (0.50) |
+| 48 kHz hybrid, 28 kbit/s, given out at 16 kHz | 11.16 | 3.16 (0.28) | 3.18 (0.28) | 5.83 (0.52) |
 
 The last line is fast because the decoder skips the part of a hybrid frame that an output at 16 kHz cannot carry.
 
-**Decoding everything.** Over all 12 conformance vectors at 48 kHz stereo, which are mostly music, aoede takes 14492 ns a packet (0.81 of libopus's 17976), and 16163 (0.90) with `fixed`. `opus1` is faster there, at 9629 (0.54). This codec is tuned for speech.
+### Decoding everything
 
-**Encoding speech.** 60 s of speech in 20 ms packets. libopus decodes every packet. Each time is the best of five runs of the rig.
-
-| Input, bitrate asked | Encoder | ns per packet | kbit/s made | Signal to noise by frame, dB |
-|---|---|---|---|---|
-| 8 kHz, 12 kbit/s | libopus | 38786 | 10.5 | 8.8 |
-| | aoede | 13276 (0.34) | 11.7 | 14.0 |
-| | aoede, `fixed` | 11473 (0.30) | 11.7 | 14.0 |
-| | opus1 | 24143 (0.62) | 10.5 | 8.8 |
-| 8 kHz, 20 kbit/s | libopus | 40406 | 17.3 | 9.6 |
-| | aoede | 13979 (0.35) | 19.5 | 20.8 |
-| | aoede, `fixed` | 12035 (0.30) | 19.5 | 20.8 |
-| | opus1 | 24732 (0.61) | 17.6 | 9.6 |
-| 16 kHz, 16 kbit/s | libopus | 84482 | 14.4 | 9.1 |
-| | aoede | 25677 (0.30) | 15.7 | 13.3 |
-| | aoede, `fixed` | 24331 (0.29) | 15.7 | 13.3 |
-| | opus1 | 46291 (0.55) | 14.4 | 9.1 |
-| 16 kHz, 24 kbit/s | libopus | 85848 | 21.2 | 9.9 |
-| | aoede | 26760 (0.31) | 23.8 | 17.5 |
-| | aoede, `fixed` | 25010 (0.29) | 23.8 | 17.5 |
-| | opus1 | 46574 (0.54) | 21.5 | 9.9 |
-
-Read the last column with care. It measures how close the decoded waveform is to the source, which is what this encoder aims at; it is not a listening test. aoede also makes packets about a tenth larger for the same bitrate asked, which accounts for part of the gain. The spectral distance to the source is about the same for all of them.
+Over all 12 conformance vectors at 48 kHz stereo, which are mostly music, aoede takes 14.49 µs a packet (0.81 of libopus's 17.98), and 16.16 (0.90) with `fixed`. `opus1` is faster there, at 9.63 (0.54). This codec is tuned for speech.
 
 ## Without floating point
 
